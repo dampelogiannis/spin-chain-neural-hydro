@@ -2,7 +2,7 @@
 
 Learning emergent nonlinear coupled spin–energy hydrodynamics directly from ensemble-averaged microscopic Hamiltonian dynamics, with exact discrete conservation laws enforced by construction.
 
-> **Project Status:** Stage 1 (symplectic simulator & physics tests) and Stage 2 (Local Gibbs data pipeline) complete; Stage 3 (Flux-Form 1D FNO training) and Stage 4 (benchmarks & plots) in progress.
+
 
 ## Problem & Physical Motivation
 
