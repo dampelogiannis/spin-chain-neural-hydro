@@ -1,11 +1,11 @@
 """
-Batched symplectic simulator and exact Heat-Bath (Gibbs) sampler
-for the 1D Classical XXZ Spin Chain with periodic boundary conditions.
+batched symplectic simulator and exact Gibbs sampler
+for the 1D (classical) XXZ spin chain with periodic boundary conditions.
 
-Hamiltonian:
+hamiltonian:
     H = - sum_{i=0}^{L-1} (S_i^x S_{i+1}^x + S_i^y S_{i+1}^y + delta * S_i^z S_{i+1}^z)
 
-Equations of motion:
+EOM:
     dS_i / dt = S_i x H_eff,i
 """
 
@@ -21,13 +21,13 @@ _YOSHIDA_W0 = -_CBRT2 / (2.0 - _CBRT2)
 
 def _rodrigues_rotate(spins: torch.Tensor, field: torch.Tensor, dt: float) -> torch.Tensor:
     """
-    Exact integration of dS/dt = S x H for constant field H over step dt.
-    Preserves ||S||_2 and (S . H) to machine precision.
+    exact integration of dS/dt = S x H for constant field H over step dt.
+    preserves ||S||_2 and (S . H) (error less than floating-point).
 
     Args:
         spins: Tensor of shape (..., 3)
-        field: Tensor of shape (..., 3)
-        dt: Scalar timestep
+        field: tensor of shape (..., 3)
+        dt:  time step
     """
     norm = torch.linalg.norm(field, dim=-1, keepdim=True)
     safe_norm = torch.clamp(norm, min=1e-15)
@@ -100,9 +100,9 @@ def yoshida4_step(spins: torch.Tensor, delta: float | torch.Tensor, dt: float) -
 
 def compute_energy_density(spins: torch.Tensor, delta: float | torch.Tensor) -> torch.Tensor:
     """
-    Site-symmetric local energy density e_i = 0.5 * (h_{i-1} + h_i),
+    site-symmetric local energy density e_i = 0.5 * (h_{i-1} + h_i),
     where bond energy h_i = -(S_i^x S_{i+1}^x + S_i^y S_{i+1}^y + delta * S_i^z S_{i+1}^z).
-    Satisfies sum_i e_i == H identically.
+    satisfies sum_i e_i == H identically.
 
     Returns:
         Tensor of shape (B, L)
@@ -118,7 +118,7 @@ def compute_energy_density(spins: torch.Tensor, delta: float | torch.Tensor) -> 
 
 def compute_spin_current(spins: torch.Tensor) -> torch.Tensor:
     """
-    Microscopic z-spin current J^z_{i+1/2} = S_i^y S_{i+1}^x - S_i^x S_{i+1}^y on bond (i, i+1).
+    microscopic z-spin current J^z_{i+1/2} = S_i^y S_{i+1}^x - S_i^x S_{i+1}^y on bond (i, i+1).
     Satisfies exact continuity: d(S_i^z)/dt = -(J^z_{i+1/2} - J^z_{i-1/2}).
 
     Returns:
@@ -137,8 +137,8 @@ def evolve(
     method: str = "yoshida4",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Evolve a batch of spin chains and record ensemble-averaged hydrodynamic profiles
-    (m^z(x, t), e(x, t)) at evenly spaced macroscopic intervals.
+    evolve a batch of spin chains and record ensemble-averaged hydrodynamic fields
+    (m^z(x, t), e(x, t)) at evenly spaced (macroscopic) intervals.
 
     Args:
         initial_spins: (B, L, 3) tensor of unit spins (L must be even)
@@ -228,7 +228,7 @@ def sample_local_gibbs(
     num_sweeps: int = 50,
 ) -> torch.Tensor:
     """
-    Exact even-odd Heat-Bath (Gibbs) sampler for the inhomogeneous Local Gibbs State:
+    Exact even-odd Gibbs sampler for the inhomogeneous Local Gibbs State:
         P({S_i}) propto exp( -sum_i beta_i * h_i + sum_i B_i * S_i^z )
     where h_i is the XXZ interaction on bond (i, i+1).
 

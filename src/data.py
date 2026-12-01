@@ -1,6 +1,6 @@
 """
-Inhomogeneous Local Gibbs profile generators, spatial block coarse-graining,
-and PyTorch Dataset for macroscopic hydrodynamic trajectories.
+Inhomogeneous local Gibbs profile generators, coarse-graining,
+and PyTorch Dataset for hydro.
 """
 
 from __future__ import annotations
@@ -39,12 +39,12 @@ def sample_inhomogeneous_profiles(
     dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Generate smooth, strictly 2*pi-periodic profiles (beta_i, B_i) on a ring of size L
-    for preparing large-amplitude inhomogeneous Local Gibbs initial states.
+    Generate smooth, 2*pi-periodic profiles (beta_i, B_i) on a ring of size L
+    for preparing long wavelength inhomogeneous Local Gibbs initial states.
 
     Args:
-        length: Microscopic lattice size L
-        kind: One of 'fourier', 'domain_wall', or 'pulse'
+        length: lattice size L
+        kind: 'fourier', 'domain_wall', or 'pulse'
         generator: PyTorch RNG for reproducibility
 
     Returns:

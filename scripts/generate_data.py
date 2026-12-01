@@ -1,12 +1,12 @@
 """
 Generate coarse-grained hydrodynamic datasets (train / val / test / benchmarks)
-from ensemble simulations of inhomogeneous Local Gibbs states in the 1D XXZ chain.
+from ensemble simulations of inhomogeneous local gibbs states in the 1D XXZ chain.
 
-Usage:
-    Quick laptop check (~3 seconds):
+
+    Quick check:
         python scripts/generate_data.py --smoke-test
 
-    Full dataset (recommended on Colab T4 GPU, ~3 minutes):
+    Full dataset:
         python scripts/generate_data.py
 """
 
@@ -106,9 +106,9 @@ def generate_canonical_benchmarks(
     device: torch.device,
 ) -> dict[str, torch.Tensor | float | int]:
     """
-    Generate 3 clean, interpretable physics test cases (with 2x ensemble averaging):
+    Generate 3 physics test cases (with 2x ensemble averaging):
       1. Isotropic point (delta = 1.0) localized spin pulse at low temperature
-      2. Easy-axis (delta = 2.0) localized spin pulse (normal Fickian diffusion)
+      2. Easy-axis (delta = 2.0) localized spin pulse (normal diffusion)
       3. Strongly nonlinear spin + temperature domain wall at delta = 1.6
     """
     torch.manual_seed(9999)
