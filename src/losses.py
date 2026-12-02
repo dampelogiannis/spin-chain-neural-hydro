@@ -1,86 +1,110 @@
-"""
-Multi-step autoregressive Sobolev H^1 rollout loss and conservation diagnostics.
-"""
+"""Channel-scaled Sobolev H^1 + flux rollout loss, conservation drift, and reference baselines."""
 
 from __future__ import annotations
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 
 def periodic_spatial_gradient(u: torch.Tensor, dx: float) -> torch.Tensor:
-    """
-    discrete periodic forward difference (u_{i+1} - u_i) / dx along the last axis.
-    Matches the staggered finite-volume grid geometry of FluxFormFNO1D.
-    """
+    """Periodic forward difference (u_{i+1} - u_i) / dx along the last axis."""
     return (torch.roll(u, shifts=-1, dims=-1) - u) / dx
 
 
 def conservation_drift(u_pred: torch.Tensor, u_ref: torch.Tensor) -> torch.Tensor:
-    """
-    Compute worst-case absolute drift in spatially averaged conserved densities [m^z, e]
-    across batch, rollout horizon, and channels:
-        max_{b, k, c} |<u_pred(x, t_k)>_x - <u_ref(x, t_0)>_x|
+    """Worst-case absolute drift max_{b,k,c} |<u_pred(t_k)>_x - <u_ref>_x|."""
+    return torch.max(torch.abs(u_pred.mean(dim=-1) - u_ref.mean(dim=-1).unsqueeze(1)))
 
-    Args:
-        u_pred: Predicted trajectory of shape (B, K, 2, Nx)
-        u_ref:  Initial reference state u(t_0) of shape (B, 2, Nx)
-    Returns:
-        Scalar tensor giving maximum conservation drift.
+
+def ensemble_noise_floor(replica_trajectories: torch.Tensor) -> torch.Tensor:
     """
-    pred_means = u_pred.mean(dim=-1)             # (B, K, 2)
-    ref_means = u_ref.mean(dim=-1).unsqueeze(1)  # (B, 1, 2)
-    return torch.max(torch.abs(pred_means - ref_means))
+    Unbiased per-channel Monte Carlo variance Var(u_bar - u_inf) = Var(u_r) / R from R replicas,
+    for replica_trajectories of shape (N, R, T, 2, Nx).
+    """
+    num_replicas = replica_trajectories.shape[1]
+    if num_replicas < 2:
+        raise ValueError("Need at least 2 replicas to estimate the noise floor.")
+    var_single = replica_trajectories.double().var(dim=1, unbiased=True)
+    return (var_single / num_replicas).mean(dim=(0, 1, 3)).float()
+
+
+def persistence_mse(history: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    """Per-channel MSE of the trivial persistence forecast u(t + k dt) = u(t)."""
+    pred = history[:, -1:].expand_as(targets)
+    return ((pred - targets) ** 2).mean(dim=(0, 1, 3))
 
 
 class SobolevRolloutLoss(nn.Module):
     """
-    Discrete Sobolev H^1 loss averaged over a K-step autoregressive rollout:
-        L = ||u_pred - u_true||_{L^2}^2 + grad_weight * ||d_x u_pred - d_x u_true||_{L^2}^2
-
-    Using a moderate `grad_weight` (~0.2) sharpens nonlinear domain walls and pulses
-    without overfitting finite-ensemble Monte Carlo shot noise at high wavenumbers.
+    Channel-normalized Sobolev H^1 rollout loss with optional direct flux supervision:
+        L = ||(u - u*) / sigma_u||_2^2
+          + grad_weight * ||d_x(u - u*) / sigma_u||_2^2
+          + flux_weight * ||(j - j*) / sigma_j||_2^2.
+    Returned diagnostics ('mse', 'mse_mz', 'mse_e', 'grad_mse', 'flux_mse') are always in raw
+    physical units so they remain directly comparable across runs and against `noise_floor`.
     """
 
-    def __init__(self, dx: float = 2.0, grad_weight: float = 0.2) -> None:
+    def __init__(
+        self,
+        dx: float = 2.0,
+        grad_weight: float = 0.2,
+        flux_weight: float = 0.0,
+        channel_scale: torch.Tensor | None = None,
+        flux_scale: torch.Tensor | None = None,
+    ) -> None:
         super().__init__()
         if dx <= 0.0:
             raise ValueError(f"Grid spacing dx must be positive, got dx={dx}.")
-        if grad_weight < 0.0:
-            raise ValueError(f"grad_weight must be non-negative, got {grad_weight}.")
+        if grad_weight < 0.0 or flux_weight < 0.0:
+            raise ValueError("Loss weights must be non-negative.")
         self.dx = float(dx)
         self.grad_weight = float(grad_weight)
+        self.flux_weight = float(flux_weight)
+
+        u_scale = torch.ones(2) if channel_scale is None else torch.clamp(channel_scale.float().view(2), min=1e-6)
+        j_scale = torch.ones(2) if flux_scale is None else torch.clamp(flux_scale.float().view(2), min=1e-6)
+        self.register_buffer("u_scale", u_scale)
+        self.register_buffer("j_scale", j_scale)
 
     def forward(
         self,
         pred: torch.Tensor,
         target: torch.Tensor,
+        pred_flux: torch.Tensor | None = None,
+        target_flux: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """
-        Args:
-            pred:   Predicted rollout tensor of shape (B, K, 2, Nx)
-            target: Ground-truth rollout tensor of shape (B, K, 2, Nx)
-
-        Returns:
-            total_loss: Differentiable scalar tensor
-            metrics:    Detached scalar diagnostics ('loss', 'mse', 'grad_mse')
-        """
         if pred.shape != target.shape:
             raise ValueError(f"Shape mismatch: pred {tuple(pred.shape)} vs target {tuple(target.shape)}.")
 
-        mse = F.mse_loss(pred, target)
+        diff = pred - target
+        per_ch_mse = (diff ** 2).mean(dim=(0, 1, 3))
+        raw_mse = per_ch_mse.mean()
+
+        u_inv2 = (1.0 / (self.u_scale ** 2)).to(dtype=pred.dtype)
+        total = (per_ch_mse * u_inv2).mean()
+
         if self.grad_weight > 0.0:
-            pred_dx = periodic_spatial_gradient(pred, self.dx)
-            target_dx = periodic_spatial_gradient(target, self.dx)
-            grad_mse = F.mse_loss(pred_dx, target_dx)
-            total = mse + self.grad_weight * grad_mse
+            grad_diff = periodic_spatial_gradient(pred, self.dx) - periodic_spatial_gradient(target, self.dx)
+            per_ch_grad = (grad_diff ** 2).mean(dim=(0, 1, 3))
+            raw_grad = per_ch_grad.mean()
+            total = total + self.grad_weight * (per_ch_grad * u_inv2).mean()
         else:
-            grad_mse = torch.zeros_like(mse)
-            total = mse
+            raw_grad = torch.zeros_like(raw_mse)
+
+        if self.flux_weight > 0.0 and pred_flux is not None and target_flux is not None:
+            j_diff = pred_flux - target_flux
+            per_ch_flux = (j_diff ** 2).mean(dim=(0, 1, 3))
+            raw_flux = per_ch_flux.mean()
+            j_inv2 = (1.0 / (self.j_scale ** 2)).to(dtype=pred.dtype)
+            total = total + self.flux_weight * (per_ch_flux * j_inv2).mean()
+        else:
+            raw_flux = torch.zeros_like(raw_mse)
 
         metrics = {
             "loss": float(total.detach().item()),
-            "mse": float(mse.detach().item()),
-            "grad_mse": float(grad_mse.detach().item()),
+            "mse": float(raw_mse.detach().item()),
+            "mse_mz": float(per_ch_mse[0].detach().item()),
+            "mse_e": float(per_ch_mse[1].detach().item()),
+            "grad_mse": float(raw_grad.detach().item()),
+            "flux_mse": float(raw_flux.detach().item()),
         }
         return total, metrics
