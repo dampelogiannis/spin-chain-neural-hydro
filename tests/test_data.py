@@ -1,4 +1,5 @@
 import torch
+from scripts.train import augment_xxz_symmetries
 from src.data import HydroTrajectoryDataset, coarse_grain_trajectory, sample_inhomogeneous_profiles
 
 
@@ -31,3 +32,24 @@ def test_hydro_trajectory_dataset_window_slicing():
     assert history.shape == (4, 2, 16)
     assert targets.shape == (6, 2, 16)
     assert delta.ndim == 0
+
+
+def test_symmetry_augmentation_preserves_discrete_continuity():
+    gen = torch.Generator().manual_seed(9)
+    dt, dx = 0.5, 2.0
+    u0 = torch.randn(8, 1, 2, 16, generator=gen, dtype=torch.float64)
+    flux = torch.randn(8, 4, 2, 16, generator=gen, dtype=torch.float64)
+
+    preds = []
+    cur = u0[:, 0]
+    for k in range(4):
+        div_j = (flux[:, k] - torch.roll(flux[:, k], shifts=1, dims=-1)) / dx
+        cur = cur - dt * div_j
+        preds.append(cur)
+    targets = torch.stack(preds, dim=1)
+
+    h_aug, t_aug, j_aug = augment_xxz_symmetries(u0, targets, flux, generator=gen)
+    u_seq = torch.cat([h_aug, t_aug], dim=1)
+    du = u_seq[:, 1:] - u_seq[:, :-1]
+    div_j_aug = (j_aug - torch.roll(j_aug, shifts=1, dims=-1)) / dx
+    assert torch.max(torch.abs(du + dt * div_j_aug)).item() < 1e-14

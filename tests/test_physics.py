@@ -1,7 +1,9 @@
 import pytest
 import torch
 
+from src.data import coarse_grain_flux, coarse_grain_trajectory
 from src.simulator import (
+    compute_energy_current,
     compute_energy_density,
     compute_spin_current,
     evolve,
@@ -69,11 +71,29 @@ def test_microscopic_continuity_equation():
     s_plus = yoshida4_step(spins, delta, +dt)
     s_minus = yoshida4_step(spins, delta, -dt)
     dsz_dt = (s_plus[..., 2] - s_minus[..., 2]) / (2.0 * dt)
+    de_dt = (compute_energy_density(s_plus, delta) - compute_energy_density(s_minus, delta)) / (2.0 * dt)
 
     j_z = compute_spin_current(spins)
-    div_j = j_z - torch.roll(j_z, shifts=1, dims=1)
+    j_e = compute_energy_current(spins, delta)
+    div_jz = j_z - torch.roll(j_z, shifts=1, dims=1)
+    div_je = j_e - torch.roll(j_e, shifts=1, dims=1)
 
-    assert torch.max(torch.abs(dsz_dt + div_j)).item() < 1e-9
+    assert torch.max(torch.abs(dsz_dt + div_jz)).item() < 1e-9
+    assert torch.max(torch.abs(de_dt + div_je)).item() < 1e-9
+
+
+def test_coarse_grained_integrated_flux_continuity():
+    spins = _random_unit_spins(batch=6, length=16, seed=21)
+    delta, dt, steps, snaps, block = 1.6, 0.01, 20, 3, 2
+    hydro, fluxes, _ = evolve(spins, delta=delta, dt=dt, steps_per_snapshot=steps, num_snapshots=snaps, return_fluxes=True)
+
+    u_coarse = coarse_grain_trajectory(hydro, block_size=block)
+    j_coarse = coarse_grain_flux(fluxes, block_size=block)
+    dt_macro, dx_macro = dt * steps, float(block)
+
+    du = u_coarse[1:] - u_coarse[:-1]
+    div_j = (j_coarse - torch.roll(j_coarse, shifts=1, dims=-1)) / dx_macro
+    assert torch.max(torch.abs(du + dt_macro * div_j)).item() < 2e-5
 
 
 def test_gibbs_sampler_langevin_limit():
@@ -93,11 +113,7 @@ def test_gibbs_sampler_langevin_limit():
 
 
 def test_gibbs_measure_stationarity_under_hamiltonian_flow():
-    """
-    Non-conserved local observables (like <(S_i^z)^2> and <S_i^z S_{i+1}^z>) must remain
-    stationary in time when initialized from the homogeneous Gibbs equilibrium state.
-    Cross-validates sampler signs/anisotropy against Hamiltonian equations of motion.
-    """
+    """Non-conserved observables (<(S_i^z)^2>, <S_i^z S_{i+1}^z>) stay stationary under Hamiltonian flow."""
     torch.manual_seed(2026)
     length = 16
     delta = 2.0

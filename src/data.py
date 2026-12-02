@@ -1,7 +1,4 @@
-"""
-Inhomogeneous local Gibbs profile generators, coarse-graining,
-and PyTorch Dataset for hydro.
-"""
+"""Inhomogeneous local Gibbs profile generators, spatial coarse-graining, and trajectory dataset."""
 
 from __future__ import annotations
 import math
@@ -10,25 +7,22 @@ from torch.utils.data import Dataset
 
 
 def coarse_grain_trajectory(hydro_traj: torch.Tensor, block_size: int = 2) -> torch.Tensor:
-    """
-    Spatially block-average hydrodynamic fields [m^z, e] over adjacent blocks of size `block_size`.
-    Preserves exact spatial mean: mean_X u_coarse(X, t) == mean_i u_micro(i, t).
-
-    Args:
-        hydro_traj: Tensor of shape (T, 2, L)
-        block_size: Number of microscopic sites per macroscopic cell
-
-    Returns:
-        Coarse-grained tensor of shape (T, 2, L // block_size)
-    """
+    """Block-average [m^z, e] from (T, 2, L) to (T, 2, L // block_size), preserving spatial means."""
     if hydro_traj.ndim != 3 or hydro_traj.shape[1] != 2:
         raise ValueError(f"Expected shape (T, 2, L), got {tuple(hydro_traj.shape)}.")
     t_steps, channels, length = hydro_traj.shape
     if length % block_size != 0:
         raise ValueError(f"Lattice size L={length} must be divisible by block_size={block_size}.")
+    return hydro_traj.reshape(t_steps, channels, length // block_size, block_size).mean(dim=-1)
 
-    nx = length // block_size
-    return hydro_traj.reshape(t_steps, channels, nx, block_size).mean(dim=-1)
+
+def coarse_grain_flux(flux_traj: torch.Tensor, block_size: int = 2) -> torch.Tensor:
+    """Extract inter-block boundary currents J_{b(I+1)-1/2} from (T, 2, L) to (T, 2, L // block_size)."""
+    if flux_traj.ndim != 3 or flux_traj.shape[1] != 2:
+        raise ValueError(f"Expected shape (T, 2, L), got {tuple(flux_traj.shape)}.")
+    if flux_traj.shape[2] % block_size != 0:
+        raise ValueError(f"Lattice size L={flux_traj.shape[2]} must be divisible by block_size={block_size}.")
+    return flux_traj[:, :, block_size - 1 :: block_size].contiguous()
 
 
 def sample_inhomogeneous_profiles(
@@ -38,19 +32,7 @@ def sample_inhomogeneous_profiles(
     device: torch.device | str = "cpu",
     dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Generate smooth, 2*pi-periodic profiles (beta_i, B_i) on a ring of size L
-    for preparing long wavelength inhomogeneous Local Gibbs initial states.
-
-    Args:
-        length: lattice size L
-        kind: 'fourier', 'domain_wall', or 'pulse'
-        generator: PyTorch RNG for reproducibility
-
-    Returns:
-        beta_profile: Tensor of shape (L,) with beta_i >= 0.15
-        field_profile: Tensor of shape (L,)
-    """
+    """Generate smooth 2pi-periodic (beta_i, B_i) profiles ('fourier', 'domain_wall', or 'pulse')."""
     theta = torch.linspace(0.0, 2.0 * math.pi * (1.0 - 1.0 / length), length, device=device, dtype=dtype)
 
     def _rand_uniform(low: float, high: float) -> float:
@@ -58,8 +40,7 @@ def sample_inhomogeneous_profiles(
 
     if kind == "fourier":
         beta_mid = _rand_uniform(0.6, 1.8)
-        max_amp = min(beta_mid - 0.15, 0.9)
-        beta_amp = _rand_uniform(0.15, max_amp)
+        beta_amp = _rand_uniform(0.15, min(beta_mid - 0.15, 0.9))
 
         wave_b = torch.zeros_like(theta)
         wave_h = torch.zeros_like(theta)
@@ -75,12 +56,9 @@ def sample_inhomogeneous_profiles(
         wave_h = wave_h / torch.clamp(torch.max(torch.abs(wave_h)), min=1e-6)
 
         beta_profile = beta_mid + beta_amp * wave_b
-        b0 = _rand_uniform(-1.0, 1.0)
-        b_amp = _rand_uniform(0.6, 2.2)
-        field_profile = b0 + b_amp * wave_h
+        field_profile = _rand_uniform(-1.0, 1.0) + _rand_uniform(0.6, 2.2) * wave_h
 
     elif kind == "domain_wall":
-        # Smooth, exact 2*pi-periodic opposing thermodynamic reservoirs
         phi_b = _rand_uniform(0.0, 2.0 * math.pi)
         phi_h = phi_b + _rand_uniform(-0.6, 0.6)
         width = _rand_uniform(0.18, 0.40)
@@ -100,7 +78,6 @@ def sample_inhomogeneous_profiles(
         field_profile = 0.5 * (b_left + b_right) + 0.5 * (b_right - b_left) * mask_h
 
     elif kind == "pulse":
-        # 1 or 2 localized circular-Gaussian pulses on a homogeneous background
         beta0 = _rand_uniform(0.5, 1.8)
         b0 = _rand_uniform(-0.8, 0.8)
         beta_profile = torch.full_like(theta, beta0)
@@ -126,10 +103,8 @@ def sample_inhomogeneous_profiles(
 
 class HydroTrajectoryDataset(Dataset):
     """
-    Slices macroscopic trajectories of shape (N_traj, T, 2, Nx) into training windows:
-        - history: (M, 2, Nx)   past/current states [u(t - (M-1)*dt), ..., u(t)]
-        - targets: (K, 2, Nx)   future states       [u(t + dt), ..., u(t + K*dt)]
-        - delta:   scalar ()    XXZ anisotropy parameter
+    Slices (N, T, 2, Nx) trajectories (and optional (N, T-1, 2, Nx) step-averaged fluxes) into
+    training windows of (history, targets, delta) or (history, targets, target_fluxes, delta).
     """
 
     def __init__(
@@ -138,15 +113,19 @@ class HydroTrajectoryDataset(Dataset):
         deltas: torch.Tensor,
         history_steps: int = 1,
         rollout_steps: int = 8,
+        fluxes: torch.Tensor | None = None,
     ) -> None:
         if trajectories.ndim != 4 or trajectories.shape[2] != 2:
             raise ValueError(f"Expected trajectories of shape (N, T, 2, Nx), got {tuple(trajectories.shape)}.")
-        n_traj, t_steps, _, _ = trajectories.shape
+        n_traj, t_steps, _, nx = trajectories.shape
         if deltas.shape != (n_traj,):
             raise ValueError(f"Expected deltas of shape ({n_traj},), got {tuple(deltas.shape)}.")
+        if fluxes is not None and fluxes.shape != (n_traj, t_steps - 1, 2, nx):
+            raise ValueError(f"Expected fluxes of shape {(n_traj, t_steps - 1, 2, nx)}, got {tuple(fluxes.shape)}.")
 
         self.trajectories = trajectories.float()
         self.deltas = deltas.float()
+        self.fluxes = fluxes.float() if fluxes is not None else None
         self.history_steps = history_steps
         self.rollout_steps = rollout_steps
 
@@ -160,14 +139,13 @@ class HydroTrajectoryDataset(Dataset):
     def __len__(self) -> int:
         return self.trajectories.shape[0] * self.windows_per_traj
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, ...]:
         traj_idx = idx // self.windows_per_traj
-        w_idx = idx % self.windows_per_traj
-
-        t0 = w_idx + self.history_steps - 1
+        t0 = (idx % self.windows_per_traj) + self.history_steps - 1
         traj = self.trajectories[traj_idx]
-
         history = traj[t0 - self.history_steps + 1 : t0 + 1]
         targets = traj[t0 + 1 : t0 + 1 + self.rollout_steps]
-        delta = self.deltas[traj_idx]
-        return history, targets, delta
+        if self.fluxes is not None:
+            flux_targets = self.fluxes[traj_idx, t0 : t0 + self.rollout_steps]
+            return history, targets, flux_targets, self.deltas[traj_idx]
+        return history, targets, self.deltas[traj_idx]
