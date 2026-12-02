@@ -1,8 +1,10 @@
 """
-1D fourier neuural operators for emergent spin-chain hydrodynamics:
-  - FluxFormFNO1D: predicts staggered bond currents j_{i+1/2} = [j^z, j^E] and updates
-    conserved densities u = [m^z, e] using exact finite-volume continuity eq.
-  - UnconstrainedFNO1D: parameter-matched baseline predicting cell-centered du/dt directly.
+Neural operators and PDE baselines for coarse-grained XXZ spin-chain hydrodynamics:
+  - FluxFormFNO1D ('flux'): conservative 1D FNO predicting staggered bond fluxes j_{i+1/2}.
+  - UnconstrainedFNO1D ('unconstrained' / 'projected'): cell-centered du/dt FNO, optionally
+    projected to zero spatial mean for global-only conservation.
+  - LocalConstitutiveNet ('local'): strictly local neural PDE j_{i+1/2} = -D_theta(u, delta) d_x u.
+  - LinearFickBaseline: closed-form least-squares fit of a 2x2 diffusivity matrix D(delta).
 """
 
 from __future__ import annotations
@@ -13,11 +15,7 @@ import torch.nn.functional as F
 
 
 class SpectralConv1d(nn.Module):
-    """
-    1D periodic Fourier integral operator layer truncating at `modes` lowest wavenumbers.
-    stores real and imaginary weights explicitly as real Parameters for clean float32/float64
-    casting, exact parameter counting, and optimizer compatibility.
-    """
+    """1D periodic Fourier layer truncating at `modes` lowest wavenumbers (real/imag stored explicitly)."""
 
     def __init__(self, in_channels: int, out_channels: int, modes: int) -> None:
         super().__init__()
@@ -30,14 +28,8 @@ class SpectralConv1d(nn.Module):
         self.weight_imag = nn.Parameter(scale * torch.randn(in_channels, out_channels, modes))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
-            x: Tensor of shape (B, C_in, Nx)
-        Returns:
-            Tensor of shape (B, C_out, Nx)
-        """
         batch_size, _, nx = x.shape
-        x_ft = torch.fft.rfft(x, dim=-1)  # (B, C_in, Nx // 2 + 1)
+        x_ft = torch.fft.rfft(x, dim=-1)
 
         k_max = min(self.modes, x_ft.shape[-1])
         weight = torch.complex(
@@ -55,29 +47,25 @@ class SpectralConv1d(nn.Module):
 
 
 class _FNOBlock1D(nn.Module):
-    """
-    Translation-equivariant FNO layer with multiplicative FiLM conditioning on anisotropy delta:
-        h_next = x + GELU( (1 + gamma(delta)) * (SpectralConv(x) + W_1x1(x)) + beta(delta) )
-    """
+    """Residual FNO block with FiLM conditioning on delta."""
 
     def __init__(self, width: int, modes: int, cond_dim: int) -> None:
         super().__init__()
         self.spectral = SpectralConv1d(width, width, modes)
         self.pointwise = nn.Conv1d(width, width, kernel_size=1)
         self.film = nn.Linear(cond_dim, 2 * width)
-        # Small near-identity FiLM initialization preserves early stability and step-1 gradients
         nn.init.normal_(self.film.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.film.bias)
 
     def forward(self, x: torch.Tensor, cond_emb: torch.Tensor) -> torch.Tensor:
         h = self.spectral(x) + self.pointwise(x)
-        gamma, beta = self.film(cond_emb).chunk(2, dim=-1)  # each (B, width)
+        gamma, beta = self.film(cond_emb).chunk(2, dim=-1)
         h = (1.0 + gamma.unsqueeze(-1)) * h + beta.unsqueeze(-1)
         return x + F.gelu(h)
 
 
 class _ConditionedFNOBackbone1D(nn.Module):
-    """shared delta-conditioned 1D FNO trunk used identically by FluxForm and unconstrained models."""
+    """Delta-conditioned 1D FNO trunk shared by FluxFormFNO1D and UnconstrainedFNO1D."""
 
     def __init__(
         self,
@@ -88,37 +76,26 @@ class _ConditionedFNOBackbone1D(nn.Module):
         num_layers: int = 4,
     ) -> None:
         super().__init__()
-        cond_dim = width
         self.delta_mlp = nn.Sequential(
-            nn.Linear(1, cond_dim),
+            nn.Linear(1, width),
             nn.GELU(),
-            nn.Linear(cond_dim, cond_dim),
+            nn.Linear(width, width),
             nn.GELU(),
         )
-        # +1 input channel for normalized scalar delta broadcast across space
         self.lift = nn.Conv1d(in_channels + 1, width, kernel_size=1)
         self.blocks = nn.ModuleList(
-            [_FNOBlock1D(width=width, modes=modes, cond_dim=cond_dim) for _ in range(num_layers)]
+            [_FNOBlock1D(width=width, modes=modes, cond_dim=width) for _ in range(num_layers)]
         )
         self.proj = nn.Sequential(
             nn.Conv1d(width, width, kernel_size=1),
             nn.GELU(),
             nn.Conv1d(width, out_channels, kernel_size=1),
         )
-        # Small output initialization keeps multi-step rollouts near identity at epoch 0
         nn.init.zeros_(self.proj[-1].bias)
         self.proj[-1].weight.data.mul_(0.01)
 
     def forward(self, features: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
-            features: (B, C_in, Nx)
-            delta:    (B,) XXZ anisotropy in [0.5, 2.5]
-        Returns:
-            (B, C_out, Nx)
-        """
         batch_size, _, nx = features.shape
-        # Center delta around 1.5 (midpoint of [0.5, 2.5]) to [-1, 1]
         delta_norm = delta.view(batch_size, 1).to(dtype=features.dtype) - 1.5
         cond_emb = self.delta_mlp(delta_norm)
 
@@ -154,16 +131,11 @@ def _prepare_inputs(
 
 class FluxFormFNO1D(nn.Module):
     """
-    Conservative Flux-Form 1D Fourier Neural Operator.
-
-    Maps a history window of cell-centered states [u(t - (M-1)dt), ..., u(t)] to staggered
-    inter-cell currents j_{i+1/2} = [j^z_{i+1/2}, j^E_{i+1/2}] on bond (i, i+1), and advances
-    u(t) via exact discrete finite-volume continuity:
-        u_i(t + dt) = u_i(t) - (dt / dx) * (j_{i+1/2} - j_{i-1/2}).
-
-    Guarantees exact spatial sum conservation of m^z and e, and makes every spatially
-    homogeneous equilibrium state an exact fixed point by translation equivariance.
+    Conservative 1D FNO mapping history (B, M, 2, Nx) to staggered fluxes j_{i+1/2} = [j^z, j^E]
+    and updating u_i(t + dt) = u_i(t) - (dt / dx) (j_{i+1/2} - j_{i-1/2}).
     """
+
+    supports_flux_supervision = True
 
     def __init__(
         self,
@@ -182,10 +154,8 @@ class FluxFormFNO1D(nn.Module):
         self.dt_macro = float(dt_macro)
         self.dx_macro = float(dx_macro)
 
-        # Per history frame: 2 bond-averaged densities + 2 bond finite-difference gradients = 4*M
-        in_channels = 4 * history_steps
         self.backbone = _ConditionedFNOBackbone1D(
-            in_channels=in_channels,
+            in_channels=4 * history_steps,
             out_channels=2,
             modes=modes,
             width=width,
@@ -193,18 +163,11 @@ class FluxFormFNO1D(nn.Module):
         )
 
     def _build_staggered_bond_features(self, history: torch.Tensor, dx: float) -> torch.Tensor:
-        """
-        Construct features aligned directly on staggered faces x_{i+1/2} between cell i and i+1:
-            u_face_{i+1/2}     = 0.5 * (u_i + u_{i+1})
-            du_dx_face_{i+1/2} = (u_{i+1} - u_i) / dx
-        """
         batch_size, m_steps, _, nx = history.shape
-        u_next_cell = torch.roll(history, shifts=-1, dims=-1)
-        u_face = 0.5 * (history + u_next_cell)
-        du_dx_face = (u_next_cell - history) / dx
-
-        stacked = torch.cat([u_face, du_dx_face], dim=2)  # (B, M, 4, Nx)
-        return stacked.reshape(batch_size, m_steps * 4, nx)
+        u_next = torch.roll(history, shifts=-1, dims=-1)
+        u_face = 0.5 * (history + u_next)
+        du_dx_face = (u_next - history) / dx
+        return torch.cat([u_face, du_dx_face], dim=2).reshape(batch_size, m_steps * 4, nx)
 
     def predict_flux(
         self,
@@ -212,14 +175,10 @@ class FluxFormFNO1D(nn.Module):
         delta: torch.Tensor | float,
         dx: float | None = None,
     ) -> torch.Tensor:
-        """
-        Predict inter-cell currents j_{i+1/2} = [j^z, j^E] of shape (B, 2, Nx),
-        where spatial index i denotes bond (i, (i + 1) mod Nx).
-        """
+        """Predict bond currents j_{i+1/2} of shape (B, 2, Nx) on bonds (i, (i + 1) mod Nx)."""
         history, delta_t = _prepare_inputs(history, delta, self.history_steps)
         dx_val = self.dx_macro if dx is None else float(dx)
-        bond_features = self._build_staggered_bond_features(history, dx=dx_val)
-        return self.backbone(bond_features, delta_t)
+        return self.backbone(self._build_staggered_bond_features(history, dx=dx_val), delta_t)
 
     def forward(
         self,
@@ -227,17 +186,15 @@ class FluxFormFNO1D(nn.Module):
         delta: torch.Tensor | float,
         dt: float | None = None,
         dx: float | None = None,
-    ) -> torch.Tensor:
-        """Advance current state u(t) = history[:, -1] by one macroscopic step dt."""
+        return_flux: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         dt_val = self.dt_macro if dt is None else float(dt)
         dx_val = self.dx_macro if dx is None else float(dx)
 
-        flux_right = self.predict_flux(history, delta, dx=dx_val)  # j_{i+1/2}
-        flux_left = torch.roll(flux_right, shifts=1, dims=-1)     # j_{i-1/2}
-        div_flux = (flux_right - flux_left) / dx_val
-
-        u_curr = history[:, -1]
-        return u_curr - dt_val * div_flux
+        flux_right = self.predict_flux(history, delta, dx=dx_val)
+        flux_left = torch.roll(flux_right, shifts=1, dims=-1)
+        u_next = history[:, -1] - dt_val * (flux_right - flux_left) / dx_val
+        return (u_next, flux_right) if return_flux else u_next
 
     def rollout(
         self,
@@ -246,33 +203,28 @@ class FluxFormFNO1D(nn.Module):
         steps: int,
         dt: float | None = None,
         dx: float | None = None,
-    ) -> torch.Tensor:
-        """
-        Autoregressively roll out `steps` future frames from initial `history` (B, M, 2, Nx).
-
-        Returns:
-            Predictions of shape (B, steps, 2, Nx).
-        """
+        return_fluxes: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         history, delta_t = _prepare_inputs(history, delta, self.history_steps)
         buf = history
-        preds = []
+        preds, fluxes = [], []
         for _ in range(steps):
-            u_next = self.forward(buf, delta_t, dt=dt, dx=dx)
+            u_next, flux = self.forward(buf, delta_t, dt=dt, dx=dx, return_flux=True)
             preds.append(u_next)
+            fluxes.append(flux)
             buf = torch.cat([buf[:, 1:], u_next.unsqueeze(1)], dim=1)
-        return torch.stack(preds, dim=1)
+        pred_traj = torch.stack(preds, dim=1)
+        return (pred_traj, torch.stack(fluxes, dim=1)) if return_fluxes else pred_traj
 
 
 class UnconstrainedFNO1D(nn.Module):
     """
-    parameter-matched non-conservative baseline 1D FNO.
-
-    receives cell-centered states and centered spatial derivatives (exact same 4*M input channels
-    and FNO backbone capacity as FluxFormFNO1D), but predicts cell-centered time derivatives
-    du/dt directly:
-        u_i(t + dt) = u_i(t) + dt * f_theta(history, delta)_i
-    without enforcing continuity or global conservation. --note to self: need to check this
+    Parameter-matched cell-centered FNO baseline predicting u(t + dt) = u(t) + dt * f_theta.
+    Setting `project_mean=True` subtracts the spatial mean of f_theta, enforcing global
+    conservation without local flux continuity.
     """
+
+    supports_flux_supervision = False
 
     def __init__(
         self,
@@ -282,6 +234,7 @@ class UnconstrainedFNO1D(nn.Module):
         num_layers: int = 4,
         dt_macro: float = 0.5,
         dx_macro: float = 2.0,
+        project_mean: bool = False,
     ) -> None:
         super().__init__()
         self.history_steps = history_steps
@@ -290,10 +243,10 @@ class UnconstrainedFNO1D(nn.Module):
         self.num_layers = num_layers
         self.dt_macro = float(dt_macro)
         self.dx_macro = float(dx_macro)
+        self.project_mean = bool(project_mean)
 
-        in_channels = 4 * history_steps
         self.backbone = _ConditionedFNOBackbone1D(
-            in_channels=in_channels,
+            in_channels=4 * history_steps,
             out_channels=2,
             modes=modes,
             width=width,
@@ -304,10 +257,8 @@ class UnconstrainedFNO1D(nn.Module):
         batch_size, m_steps, _, nx = history.shape
         u_right = torch.roll(history, shifts=-1, dims=-1)
         u_left = torch.roll(history, shifts=1, dims=-1)
-        du_dx_center = (u_right - u_left) / (2.0 * dx)
-
-        stacked = torch.cat([history, du_dx_center], dim=2)  # (B, M, 4, Nx)
-        return stacked.reshape(batch_size, m_steps * 4, nx)
+        du_dx = (u_right - u_left) / (2.0 * dx)
+        return torch.cat([history, du_dx], dim=2).reshape(batch_size, m_steps * 4, nx)
 
     def forward(
         self,
@@ -320,8 +271,9 @@ class UnconstrainedFNO1D(nn.Module):
         dt_val = self.dt_macro if dt is None else float(dt)
         dx_val = self.dx_macro if dx is None else float(dx)
 
-        cell_features = self._build_cell_features(history, dx=dx_val)
-        du_dt = self.backbone(cell_features, delta_t)
+        du_dt = self.backbone(self._build_cell_features(history, dx=dx_val), delta_t)
+        if self.project_mean:
+            du_dt = du_dt - du_dt.mean(dim=-1, keepdim=True)
         return history[:, -1] + dt_val * du_dt
 
     def rollout(
@@ -331,7 +283,8 @@ class UnconstrainedFNO1D(nn.Module):
         steps: int,
         dt: float | None = None,
         dx: float | None = None,
-    ) -> torch.Tensor:
+        return_fluxes: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, None]:
         history, delta_t = _prepare_inputs(history, delta, self.history_steps)
         buf = history
         preds = []
@@ -339,14 +292,187 @@ class UnconstrainedFNO1D(nn.Module):
             u_next = self.forward(buf, delta_t, dt=dt, dx=dx)
             preds.append(u_next)
             buf = torch.cat([buf[:, 1:], u_next.unsqueeze(1)], dim=1)
+        pred_traj = torch.stack(preds, dim=1)
+        return (pred_traj, None) if return_fluxes else pred_traj
+
+
+class LocalConstitutiveNet(nn.Module):
+    """
+    Strictly local nonlinear PDE baseline: a pointwise (1x1-conv) MLP maps bond-averaged state
+    u_{i+1/2} and delta to a 2x2 diffusivity matrix D_theta(u_{i+1/2}, delta), producing flux
+        j_{i+1/2} = -D_theta(u_{i+1/2}, delta) * (u_{i+1}(t) - u_i(t)) / dx.
+    """
+
+    supports_flux_supervision = True
+
+    def __init__(
+        self,
+        history_steps: int = 1,
+        width: int = 64,
+        num_layers: int = 3,
+        dt_macro: float = 0.5,
+        dx_macro: float = 2.0,
+        **_ignored,
+    ) -> None:
+        super().__init__()
+        self.history_steps = history_steps
+        self.width = width
+        self.num_layers = num_layers
+        self.dt_macro = float(dt_macro)
+        self.dx_macro = float(dx_macro)
+
+        layers: list[nn.Module] = [nn.Conv1d(2 * history_steps + 1, width, kernel_size=1), nn.GELU()]
+        for _ in range(num_layers - 1):
+            layers.extend([nn.Conv1d(width, width, kernel_size=1), nn.GELU()])
+        layers.append(nn.Conv1d(width, 4, kernel_size=1))
+        self.mlp = nn.Sequential(*layers)
+
+        nn.init.zeros_(self.mlp[-1].bias)
+        self.mlp[-1].weight.data.mul_(0.01)
+        with torch.no_grad():
+            self.mlp[-1].bias.copy_(torch.tensor([0.1, 0.0, 0.0, 0.1]))
+
+    def predict_diffusivity(
+        self,
+        history: torch.Tensor,
+        delta: torch.Tensor | float,
+    ) -> torch.Tensor:
+        """Predict local 2x2 diffusivity matrices D_theta of shape (B, 2, 2, Nx) on faces i+1/2."""
+        history, delta_t = _prepare_inputs(history, delta, self.history_steps)
+        batch_size, m_steps, _, nx = history.shape
+        u_face = 0.5 * (history + torch.roll(history, shifts=-1, dims=-1))
+        delta_ch = (delta_t.view(batch_size, 1, 1) - 1.5).expand(batch_size, 1, nx)
+        inp = torch.cat([u_face.reshape(batch_size, 2 * m_steps, nx), delta_ch], dim=1)
+        return self.mlp(inp).reshape(batch_size, 2, 2, nx)
+
+    def predict_flux(
+        self,
+        history: torch.Tensor,
+        delta: torch.Tensor | float,
+        dx: float | None = None,
+    ) -> torch.Tensor:
+        history, delta_t = _prepare_inputs(history, delta, self.history_steps)
+        dx_val = self.dx_macro if dx is None else float(dx)
+        d_mat = self.predict_diffusivity(history, delta_t)
+        u_curr = history[:, -1]
+        du_dx = (torch.roll(u_curr, shifts=-1, dims=-1) - u_curr) / dx_val
+        return -torch.einsum("bcij,bj->bci", d_mat, du_dx) if du_dx.ndim == 2 else -torch.einsum("badx,bdx->bax", d_mat, du_dx)
+
+    def forward(
+        self,
+        history: torch.Tensor,
+        delta: torch.Tensor | float,
+        dt: float | None = None,
+        dx: float | None = None,
+        return_flux: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        dt_val = self.dt_macro if dt is None else float(dt)
+        dx_val = self.dx_macro if dx is None else float(dx)
+        flux_right = self.predict_flux(history, delta, dx=dx_val)
+        flux_left = torch.roll(flux_right, shifts=1, dims=-1)
+        u_next = history[:, -1] - dt_val * (flux_right - flux_left) / dx_val
+        return (u_next, flux_right) if return_flux else u_next
+
+    def rollout(
+        self,
+        history: torch.Tensor,
+        delta: torch.Tensor | float,
+        steps: int,
+        dt: float | None = None,
+        dx: float | None = None,
+        return_fluxes: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        history, delta_t = _prepare_inputs(history, delta, self.history_steps)
+        buf = history
+        preds, fluxes = [], []
+        for _ in range(steps):
+            u_next, flux = self.forward(buf, delta_t, dt=dt, dx=dx, return_flux=True)
+            preds.append(u_next)
+            fluxes.append(flux)
+            buf = torch.cat([buf[:, 1:], u_next.unsqueeze(1)], dim=1)
+        pred_traj = torch.stack(preds, dim=1)
+        return (pred_traj, torch.stack(fluxes, dim=1)) if return_fluxes else pred_traj
+
+
+class LinearFickBaseline(nn.Module):
+    """
+    Linear coupled diffusion baseline j = -D(delta) d_x u, where D(delta) = D_0 + D_1 s + D_2 s^2
+    (s = delta - 1.5, 12 scalar parameters) is fit by closed-form least squares on training data,
+    and evolved with sub-stepped finite-volume continuity.
+    """
+
+    def __init__(self, dt_macro: float = 0.5, dx_macro: float = 2.0, substeps: int = 4) -> None:
+        super().__init__()
+        self.dt_macro = float(dt_macro)
+        self.dx_macro = float(dx_macro)
+        self.substeps = int(substeps)
+        self.register_buffer("poly_weights", torch.zeros(3, 2, 2))  # (degree, out_ch, in_ch)
+
+    @staticmethod
+    def _delta_basis(delta: torch.Tensor) -> torch.Tensor:
+        s = delta - 1.5
+        return torch.stack([torch.ones_like(s), s, s * s], dim=-1)  # (..., 3)
+
+    def diffusivity(self, delta: torch.Tensor) -> torch.Tensor:
+        basis = self._delta_basis(delta).to(dtype=self.poly_weights.dtype)
+        return torch.einsum("...p,pab->...ab", basis, self.poly_weights)
+
+    @torch.no_grad()
+    def fit(
+        self,
+        trajectories: torch.Tensor,
+        deltas: torch.Tensor,
+        fluxes: torch.Tensor | None = None,
+    ) -> "LinearFickBaseline":
+        """Fit D(delta) from (N, T, 2, Nx) trajectories and optional (N, T-1, 2, Nx) fluxes."""
+        u_mid = 0.5 * (trajectories[:, :-1] + trajectories[:, 1:]).double()
+        du_dx = (torch.roll(u_mid, shifts=-1, dims=-1) - u_mid) / self.dx_macro  # (N, T-1, 2, Nx)
+        basis = self._delta_basis(deltas.double())[:, None, None, :]             # (N, 1, 1, 3)
+
+        if fluxes is not None:
+            # j = -sum_{p, b} W_{p, a, b} * (basis_p * du_dx_b)
+            features = -(du_dx.permute(0, 1, 3, 2).unsqueeze(-2) * basis.unsqueeze(-1)).reshape(-1, 6)
+            targets = fluxes.double().permute(0, 1, 3, 2).reshape(-1, 2)
+        else:
+            # du/dt = +sum_{p, b} W_{p, a, b} * (basis_p * d_xx u_b)
+            d_xx = (du_dx - torch.roll(du_dx, shifts=1, dims=-1)) / self.dx_macro
+            features = (d_xx.permute(0, 1, 3, 2).unsqueeze(-2) * basis.unsqueeze(-1)).reshape(-1, 6)
+            du_dt = ((trajectories[:, 1:] - trajectories[:, :-1]).double() / self.dt_macro)
+            targets = du_dt.permute(0, 1, 3, 2).reshape(-1, 2)
+
+        sol = torch.linalg.lstsq(features, targets).solution  # (6, 2) -> (3, 2_in, 2_out)
+        w = sol.reshape(3, 2, 2).permute(0, 2, 1).contiguous()
+        self.poly_weights.copy_(w.to(dtype=self.poly_weights.dtype, device=self.poly_weights.device))
+        return self
+
+    def forward(self, u: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+        d_mat = self.diffusivity(delta.to(device=u.device, dtype=u.dtype))  # (B, 2, 2)
+        dt_sub = self.dt_macro / self.substeps
+        cur = u
+        for _ in range(self.substeps):
+            du_dx = (torch.roll(cur, shifts=-1, dims=-1) - cur) / self.dx_macro
+            flux = -torch.einsum("bij,bjx->bix", d_mat, du_dx)
+            cur = cur - dt_sub * (flux - torch.roll(flux, shifts=1, dims=-1)) / self.dx_macro
+        return cur
+
+    def rollout(self, history: torch.Tensor, delta: torch.Tensor | float, steps: int) -> torch.Tensor:
+        history, delta_t = _prepare_inputs(history, delta, history.shape[1])
+        cur = history[:, -1]
+        preds = []
+        for _ in range(steps):
+            cur = self.forward(cur, delta_t)
+            preds.append(cur)
         return torch.stack(preds, dim=1)
 
 
-def build_model(model_type: str, **kwargs) -> FluxFormFNO1D | UnconstrainedFNO1D:
-    """Factory helper for instantiating 'flux' or 'unconstrained' FNO models."""
+def build_model(model_type: str, **kwargs) -> nn.Module:
     kind = model_type.lower().strip()
     if kind == "flux":
         return FluxFormFNO1D(**kwargs)
     if kind == "unconstrained":
-        return UnconstrainedFNO1D(**kwargs)
-    raise ValueError(f"Unknown model_type '{model_type}'. Choose 'flux' or 'unconstrained'.")
+        return UnconstrainedFNO1D(project_mean=False, **kwargs)
+    if kind == "projected":
+        return UnconstrainedFNO1D(project_mean=True, **kwargs)
+    if kind == "local":
+        return LocalConstitutiveNet(**kwargs)
+    raise ValueError(f"Unknown model_type '{model_type}'. Choose 'flux', 'unconstrained', 'projected', or 'local'.")

@@ -1,52 +1,78 @@
-# Flux-Form Neural Hydrodynamics for the 1D Classical XXZ Spin Chain
+# spin-chain-neural-hydro
 
-Learning emergent nonlinear coupled spin–energy hydrodynamics directly from ensemble-averaged microscopic Hamiltonian dynamics, with exact discrete conservation laws enforced by construction.
+Testing where two-field local-equilibrium hydrodynamics holds—and where memory or extra slow modes break it—in the 1D classical XXZ spin chain, using conservative neural operators trained on ensemble-averaged Hamiltonian dynamics.
 
-
-
-## Problem & Physical Motivation
-
-Consider a periodic ring of $`L`$ classical unit spins $`\vec{S}_i \in S^2`$ ($`|\vec{S}_i| = 1`$, $`L`$ even) governed by the XXZ Hamiltonian and Poisson equations of motion:
+## Problem & Approach
+ 
+On a periodic ring of $L$ classical unit spins $\vec{S}_i \in S^2$ ($L$ even):
 
 ```math
 H = -\sum_{i=0}^{L-1} \left( S_i^x S_{i+1}^x + S_i^y S_{i+1}^y + \Delta\, S_i^z S_{i+1}^z \right), \qquad \frac{d\vec{S}_i}{dt} = \vec{S}_i \times \vec{H}_{\text{eff}, i}
 ```
 
-where total $`z`$-magnetization $`M^z = \sum_i S_i^z`$ and total energy $`H = \sum_i e_i`$ are conserved.
+Total $z$-magnetization $M^z = \sum_i S_i^z$ and total energy $H = \sum_i e_i$ are conserved.
 
-* **Why inhomogeneous Local Gibbs quenches:** Linear-response perturbations around $`\beta = 0`$ trivially reduce to constant-coefficient diffusion. Sampling large-amplitude Local Gibbs initial states $`P(\{\vec{S}_i\}) \propto \exp(-\sum_i \beta_i h_i + \sum_i B_i S_i^z)`$ across $`\Delta \in [0.5, 2.5]`$ probes nonlinear diffusivity $`D_{\alpha\beta}(m^z, e)`$ and off-diagonal Onsager spin–heat coupling where no closed-form PDE is known.
-* **Target neural operator:** Train a flux-form 1D Fourier Neural Operator $`\mathbf{j}_\theta(\mathbf{u}; \Delta)`$ on ensemble- and block-averaged fields $`\mathbf{u}(x, t) = [m^z(x, t), e(x, t)]`$, evolving states via the finite-volume continuity layer:
+In equilibrium, coarse-grained densities $\mathbf{u}(x, t) = [m^z(x, t), e(x, t)]$ fix the local conjugate parameters $(\beta, B)$. Dynamically, a Markovian two-field PDE closure does not hold uniformly across $\Delta \in [0.5, 2.5]$: at low temperature, easy-plane chains ($\Delta < 1$) support an almost-conserved in-plane twist mode, the isotropic ferromagnet ($\Delta = 1$) exhibits superdiffusive transients, and easy-axis chains ($\Delta > 1$) display slow kink relaxation.
+
+We train 1D flux-form operators $\mathbf{j}_{\theta, i+1/2}(\mathbf{u}_{t-M+1:t}; \Delta)$ on coarse-grained ensembles initialised from inhomogeneous Local Gibbs states $P \propto \exp(-\sum_i \beta_i h_i + \sum_i B_i S_i^z)$, advancing densities via finite-volume continuity:
 
 ```math
 \mathbf{u}_i(t + \Delta t_{\text{macro}}) = \mathbf{u}_i(t) - \frac{\Delta t_{\text{macro}}}{\Delta x}\Big(\mathbf{j}_{\theta, i+1/2} - \mathbf{j}_{\theta, i-1/2}\Big)
 ```
 
-which preserves total $`M^z`$ and $`E`$ to floating-point precision by construction.
+### Data & Baselines
+* **Signal-to-noise & baseline ladder:** Every split stores $R=2$ independent ensemble replicas ($N_{\text{ens}} = 16{,}384$ total chains) to measure the irreducible Monte Carlo sampling floor alongside persistence, a closed-form linear Fickian fit $\mathbf{j} = -D(\Delta)\partial_x\mathbf{u}$, a strictly local neural constitutive PDE (`LocalConstitutiveNet`, $\mathbf{j} = -D_\theta(\mathbf{u}, \Delta)\partial_x\mathbf{u}$), an unconstrained FNO, a mean-projected FNO (global-only conservation), and `FluxFormFNO1D` ($M=1$ vs. $M=4$).
+* **Out-of-distribution generalisation:** Training and validation draw $\Delta \in [0.6, 2.2]$ (spanning easy-plane, $\Delta=1$, and easy-axis); `ood_test.pt` holds out $\Delta \in [0.5, 0.6) \cup (2.2, 2.5]$, alongside small-amplitude linear-response pulses and a nonlinear domain-wall benchmark.
 
-## Numerical Verification (Implemented)
-
-* **Symplectic Integrator (`src/simulator.py`):** Batched even–odd sublattice Rodrigues rotations with 4th-order Yoshida splitting (`yoshida4`). Preserves $`|\vec{S}_i|=1`$ and $`H`$ to machine precision (`< 1e-12`), and $`M^z`$ (plus $`\vec{M}`$ at $`\Delta=1`$) to $`\mathcal{O}(\delta t^4)`$.
-* **Exact Gibbs Sampler (`src/simulator.py`):** Even–odd Heat-Bath sampler drawing from the conditional $`S^2`$ von Mises–Fisher distribution; verified against the analytical Langevin limit and Gibbs measure stationarity under Hamiltonian flow.
-* **Data Pipeline (`src/data.py`, `scripts/generate_data.py`):** Generates `fourier`, `domain_wall`, and `pulse` quenches plus three canonical benchmarks (`isotropic_pulse` at $`\Delta=1.0`$, `easy_axis_pulse` at $`\Delta=2.0`$, `nonlinear_domain_wall` at $`\Delta=1.6`$).
-
-## Quickstart
+## Usage
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -v                              # 9 physics & data verification tests
-python scripts/generate_data.py --smoke-test    # ~2s CPU sanity check
-python scripts/generate_data.py                 # Full dataset (L=128, N_ens=1024; CUDA recommended)
+python -m pytest -v
+
+# Local CPU smoke pipeline
+python scripts/generate_data.py --smoke-test
+python scripts/train.py --smoke-test --model flux --history-steps 1 --seed 0
+python scripts/train.py --smoke-test --model flux --history-steps 4 --seed 0
+python scripts/train.py --smoke-test --model local --history-steps 1 --seed 0
+
+# Full CUDA dataset and 3-seed training
+python scripts/generate_data.py
+for seed in 0 1 2; do
+  python scripts/train.py --model flux --history-steps 1 --seed $seed
+  python scripts/train.py --model flux --history-steps 4 --seed $seed
+  python scripts/train.py --model local --history-steps 1 --seed $seed
+  python scripts/train.py --model projected --history-steps 1 --seed $seed
+  python scripts/train.py --model unconstrained --history-steps 1 --seed $seed
+done
 ```
 
-## Repository Layout
+## Layout
 
 ```text
 ├── src/
-│   ├── simulator.py       # Batched Yoshida4 XXZ integrator & Heat-Bath Gibbs sampler
-│   └── data.py            # Inhomogeneous Local Gibbs profiles, coarse-graining, Dataset
+│   ├── simulator.py       # Yoshida4 XXZ integrator, spin/energy currents, Heat-Bath sampler
+│   ├── thermo.py          # Exact S^2 transfer-operator expectations, susceptibility, equilibration
+│   ├── data.py            # Local Gibbs profiles, state/flux coarse-graining, Dataset
+│   ├── models.py          # FluxFormFNO1D, Unconstrained/ProjectedFNO1D, LocalConstitutiveNet, LinearFick
+│   └── losses.py          # Channel-scaled Sobolev H^1 + flux loss, noise floor, persistence
 ├── scripts/
-│   └── generate_data.py   # Train/val/test & canonical benchmark generation
+│   ├── generate_data.py   # Train/val/test, OOD delta split, and benchmark generation
+│   └── train.py           # Multi-step rollout + flux-supervised training
 ├── tests/
-│   ├── test_physics.py    # Conservation, O(dt^4) scaling, continuity, Langevin, Gibbs tests
-│   └── test_data.py       # Coarse-graining & trajectory windowing tests
+│   ├── test_physics.py    # Conservation, O(dt^4) scaling, spin/energy continuity, Gibbs stationarity
+│   ├── test_thermo.py     # Transfer operator, adaptive equilibration, replica noise floor
+│   ├── test_data.py       # Coarse-graining, windowing, continuity-preserving augmentation
+│   └── test_models.py     # Shapes, conservation, locality, flux-gauge pinning, Fick recovery
 └── requirements.txt
+```
+
+## Key References
+
+* A. Das, K. Damle, A. Dhar, D. A. Huse, M. Kulkarni, C. B. Mendl, H. Spohn, *Nonlinear fluctuating hydrodynamics for the classical XXZ spin chain*, J. Stat. Phys. **180**, 292 (2020).
+* A. J. McRoberts, T. Bilitewski, M. Haque, R. Moessner, *Anomalous dynamics and equilibration in the classical Heisenberg chain*, Phys. Rev. B **105**, L100403 (2022).
+* J. De Nardis, S. Gopalakrishnan, R. Vasseur, B. Ware, *Subdiffusive hydrodynamics of nearly integrable anisotropic spin chains*, PNAS **119**, e2202823119 (2022).
+* Y. Kharkov et al., *Discovering hydrodynamic equations of many-body quantum systems*, arXiv:2111.02385 (2021).
+* Z. Li et al., *Fourier Neural Operator for parametric partial differential equations*, ICLR (2021).
+* H. Yu, X. Tian, W. E, Q. Li, *OnsagerNet: Learning stable and interpretable dynamics using a generalized Onsager principle*, Phys. Rev. Fluids **6**, 114402 (2021).
+* N. McGreivy, A. Hakim, *Weak baselines and reporting biases lead to overoptimism in machine learning for fluid-related partial differential equations*, Nat. Mach. Intell. **6**, 1256 (2024).
