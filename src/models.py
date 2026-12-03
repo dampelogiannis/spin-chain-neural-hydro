@@ -329,31 +329,52 @@ class LocalConstitutiveNet(nn.Module):
 
         nn.init.zeros_(self.mlp[-1].bias)
         self.mlp[-1].weight.data.mul_(0.01)
+        cfl_limit = 0.45 * (self.dx_macro ** 2) / self.dt_macro
+        p0 = min(max(0.1 / cfl_limit, 1e-3), 0.5)
+        init_logit = math.log(p0 / (1.0 - p0))
         with torch.no_grad():
-            self.mlp[-1].bias.copy_(torch.tensor([0.1, 0.0, 0.0, 0.1]))
+            self.mlp[-1].bias.copy_(torch.tensor([init_logit, 0.0, 0.0, init_logit]))
 
     def predict_diffusivity(
         self,
         history: torch.Tensor,
         delta: torch.Tensor | float,
+        dt: float | None = None,
+        dx: float | None = None,
     ) -> torch.Tensor:
-        """Predict local 2x2 diffusivity matrices D_theta of shape (B, 2, 2, Nx) on faces i+1/2."""
+        """Predict CFL-safe local 2x2 diffusivity matrices D_theta of shape (B, 2, 2, Nx) on faces i+1/2."""
         history, delta_t = _prepare_inputs(history, delta, self.history_steps)
         batch_size, m_steps, _, nx = history.shape
+        dt_val = self.dt_macro if dt is None else float(dt)
+        dx_val = self.dx_macro if dx is None else float(dx)
+        cfl_limit = 0.45 * (dx_val ** 2) / dt_val
+
         u_face = 0.5 * (history + torch.roll(history, shifts=-1, dims=-1))
         delta_ch = (delta_t.view(batch_size, 1, 1) - 1.5).expand(batch_size, 1, nx)
         inp = torch.cat([u_face.reshape(batch_size, 2 * m_steps, nx), delta_ch], dim=1)
-        return self.mlp(inp).reshape(batch_size, 2, 2, nx)
+
+        raw = self.mlp(inp).reshape(batch_size, 4, nx)
+        d00 = cfl_limit * torch.sigmoid(raw[:, 0])
+        d11 = cfl_limit * torch.sigmoid(raw[:, 3])
+        geom = torch.sqrt(d00 * d11 + 1e-12)
+        d01 = 0.9 * geom * torch.tanh(raw[:, 1])
+        d10 = 0.9 * geom * torch.tanh(raw[:, 2])
+
+        row_max = torch.maximum(d00 + d01.abs(), d11 + d10.abs())
+        cfl_scale = torch.clamp(cfl_limit / torch.clamp(row_max, min=1e-6), max=1.0)
+        d_mat = torch.stack([d00, d01, d10, d11], dim=1) * cfl_scale.unsqueeze(1)
+        return d_mat.reshape(batch_size, 2, 2, nx)
 
     def predict_flux(
         self,
         history: torch.Tensor,
         delta: torch.Tensor | float,
+        dt: float | None = None,
         dx: float | None = None,
     ) -> torch.Tensor:
         history, delta_t = _prepare_inputs(history, delta, self.history_steps)
         dx_val = self.dx_macro if dx is None else float(dx)
-        d_mat = self.predict_diffusivity(history, delta_t)
+        d_mat = self.predict_diffusivity(history, delta_t, dt=dt, dx=dx_val)
         u_curr = history[:, -1]
         du_dx = (torch.roll(u_curr, shifts=-1, dims=-1) - u_curr) / dx_val
         return -torch.einsum("bcij,bj->bci", d_mat, du_dx) if du_dx.ndim == 2 else -torch.einsum("badx,bdx->bax", d_mat, du_dx)
@@ -368,7 +389,7 @@ class LocalConstitutiveNet(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         dt_val = self.dt_macro if dt is None else float(dt)
         dx_val = self.dx_macro if dx is None else float(dx)
-        flux_right = self.predict_flux(history, delta, dx=dx_val)
+        flux_right = self.predict_flux(history, delta, dt=dt_val, dx=dx_val)
         flux_left = torch.roll(flux_right, shifts=1, dims=-1)
         u_next = history[:, -1] - dt_val * (flux_right - flux_left) / dx_val
         return (u_next, flux_right) if return_flux else u_next

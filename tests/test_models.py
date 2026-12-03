@@ -142,3 +142,25 @@ def test_linear_fick_baseline_recovers_true_diffusivity():
 
     fick_fit = LinearFickBaseline(dt_macro=0.2, dx_macro=2.0, substeps=4).double().fit(trajs, deltas, fluxes)
     assert torch.max(torch.abs(fick_fit.poly_weights - fick_true.poly_weights)).item() < 1e-12
+
+
+def test_local_constitutive_cfl_stability_and_unforced_asymmetry():
+    torch.manual_seed(37)
+    model = LocalConstitutiveNet(history_steps=1, width=32, num_layers=3, dt_macro=0.5, dx_macro=2.0).double()
+    with torch.no_grad():
+        model.mlp[-1].weight.data.mul_(200.0)
+
+    history = torch.randn(4, 1, 2, 32, dtype=torch.float64)
+    delta = torch.tensor([0.6, 1.0, 1.6, 2.2], dtype=torch.float64)
+
+    d_mat = model.predict_diffusivity(history, delta)
+    # Permute (B, 2, 2, Nx) -> (B, Nx, 2, 2) for 2x2 eigenvalues
+    eigs = torch.linalg.eigvals(d_mat.permute(0, 3, 1, 2))
+    cfl_bound = 0.5 * (2.0 ** 2) / 0.5
+    assert (eigs.real > 0.0).all()
+    assert (eigs.abs() < cfl_bound).all()
+    assert (d_mat[:, 0, 1] - d_mat[:, 1, 0]).abs().max().item() > 1e-3
+
+    rollout = model.rollout(history, delta, steps=80)
+    assert torch.isfinite(rollout).all()
+    assert conservation_drift(rollout, history[:, -1]).item() < 1e-12

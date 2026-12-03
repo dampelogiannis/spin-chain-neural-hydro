@@ -12,6 +12,7 @@ Usage:
 
 from __future__ import annotations
 import argparse
+import math
 from pathlib import Path
 import sys
 import time
@@ -33,10 +34,10 @@ LOCAL_WIDTH = 64
 NUM_LAYERS = 4
 LOCAL_LAYERS = 3
 GRAD_WEIGHT = 0.2
-FLUX_WEIGHT = 0.25
+FLUX_WEIGHT = 1e-3
 BATCH_SIZE = 64
 LR = 2e-3
-WEIGHT_DECAY = 1e-4
+WEIGHT_DECAY = 1e-3
 
 
 @torch.no_grad()
@@ -158,7 +159,7 @@ def main() -> None:
         "--model", type=str, default="flux", choices=["flux", "local", "projected", "unconstrained"]
     )
     parser.add_argument("--history-steps", type=int, default=1)
-    parser.add_argument("--epochs", type=int, default=60)
+    parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--data-dir", type=str, default="data")
     parser.add_argument("--ckpt-dir", type=str, default="checkpoints")
@@ -296,7 +297,11 @@ def main() -> None:
             **full_info,
         })
 
-        if val_metrics["loss"] < best_val_loss:
+        if (
+            math.isfinite(val_metrics["loss"])
+            and math.isfinite(full_info["full_mse"])
+            and val_metrics["loss"] < best_val_loss
+        ):
             best_val_loss = val_metrics["loss"]
             best_epoch = epoch
             best_full_mse = full_info["full_mse"]
