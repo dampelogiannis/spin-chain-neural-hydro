@@ -7,6 +7,7 @@ from src.diagnostics import (
     estimate_green_kubo,
     linearized_dispersion,
     onsager_consistency_metrics,
+    scan_state_space_passivity,
 )
 from src.models import FluxFormFNO1D, LinearFickBaseline, LocalConstitutiveNet, UnconstrainedFNO1D
 from src.simulator import compute_energy_density
@@ -42,20 +43,27 @@ def test_static_susceptibility_symmetry_positivity_and_fluctuation_identity():
 
 
 def test_linearized_dispersion_recovers_local_diffusivity_and_z2():
-    """For LocalConstitutiveNet, linearized D_eff must equal D_theta(u0) to ~1e-10 and give z_eff = 2."""
+    """For LocalConstitutiveNet, linearized D_eff must match D_theta(u0) and give z_eff = 2."""
     torch.manual_seed(3)
-    model = LocalConstitutiveNet(history_steps=1, width=16, num_layers=2, dt_macro=0.1, dx_macro=2.0)
-    with torch.no_grad():
-        model.mlp[-1].bias.copy_(torch.tensor([0.35, 0.06, 0.04, 0.25]))
-
     u0 = torch.tensor([0.25, -0.6])
     delta = 1.4
     u_unif = u0.view(1, 1, 2, 1).expand(1, 1, 2, 64).double()
-    d_exact = model.double().predict_diffusivity(u_unif, delta)[0, :, :, 0]
 
-    disp = linearized_dispersion(model, u0, delta, nx=64)
-    assert torch.max(torch.abs(disp["D_eff"] - d_exact)).item() < 1e-6
-    assert abs(disp["z_eff_lowk"].item() - 2.0) < 0.02
+    model_s1 = LocalConstitutiveNet(history_steps=1, width=16, num_layers=2, dt_macro=0.1, dx_macro=2.0, substeps=1)
+    with torch.no_grad():
+        model_s1.mlp[-1].bias.copy_(torch.tensor([-2.2, -0.05, -0.06, 0.08]))
+    d_exact_s1 = model_s1.double().predict_diffusivity(u_unif, delta)[0, :, :, 0]
+    disp_s1 = linearized_dispersion(model_s1, u0, delta, nx=64)
+    assert torch.max(torch.abs(disp_s1["D_eff"] - d_exact_s1)).item() < 1e-6
+    assert abs(disp_s1["z_eff_lowk"].item() - 2.0) < 0.02
+
+    model_s4 = LocalConstitutiveNet(history_steps=1, width=16, num_layers=2, dt_macro=0.1, dx_macro=2.0, substeps=4)
+    with torch.no_grad():
+        model_s4.mlp[-1].bias.copy_(torch.tensor([-5.4, -0.05, -0.06, 0.08]))
+    d_exact_s4 = model_s4.double().predict_diffusivity(u_unif, delta)[0, :, :, 0]
+    disp_s4 = linearized_dispersion(model_s4, u0, delta, nx=64)
+    assert torch.max(torch.abs(disp_s4["D_eff"] - d_exact_s4)).item() < 2e-5
+    assert abs(disp_s4["z_eff_lowk"].item() - 2.0) < 0.02
 
 
 def test_companion_dispersion_handles_memory_window():
@@ -159,3 +167,17 @@ def test_green_kubo_and_onsager_reciprocity():
     asym = abs((gk["L"][0, 1] - gk["L"][1, 0]).item())
     se_scale = (gk["L_se"][0, 1] + gk["L_se"][1, 0]).item() + 1e-6
     assert asym < 4.0 * se_scale
+    assert torch.isfinite(gk["D_two_thirds_tmax"]).all()
+    assert gk["tail_rel_change"].item() >= 0.0
+
+
+def test_state_space_passivity_scan():
+    torch.manual_seed(9)
+    model = LocalConstitutiveNet(history_steps=1, width=16, num_layers=2, dt_macro=0.25, dx_macro=2.0)
+    scan = scan_state_space_passivity(
+        model, nx=32, betas=(0.8, 1.4), fields=(0.0, 0.4), deltas=(0.8, 1.8)
+    )
+    assert scan["n_states"] == 8
+    assert scan["min_re_omega"] > 0.0
+    assert math.isfinite(scan["max_reciprocity_rel_err"])
+    assert math.isfinite(scan["max_unmagnetized_cross_ratio"])

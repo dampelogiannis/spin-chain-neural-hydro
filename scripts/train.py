@@ -12,6 +12,7 @@ Usage:
 
 from __future__ import annotations
 import argparse
+import copy
 import math
 from pathlib import Path
 import sys
@@ -33,6 +34,8 @@ WIDTH = 32
 LOCAL_WIDTH = 64
 NUM_LAYERS = 4
 LOCAL_LAYERS = 3
+LOCAL_SUBSTEPS = 4
+VAL_ROLLOUT_T_START = 4
 GRAD_WEIGHT = 0.2
 FLUX_WEIGHT = 1e-3
 BATCH_SIZE = 64
@@ -135,17 +138,28 @@ def evaluate_full_horizon(
     trajectories: torch.Tensor,
     deltas: torch.Tensor,
     history_steps: int,
+    channel_scale: torch.Tensor,
     device: torch.device,
+    t_start: int = VAL_ROLLOUT_T_START,
 ) -> dict[str, float]:
+    """
+    Evaluate full-horizon validation rollout starting from a common index `max(t_start, history_steps)`
+    so M=1 and M=4 models are judged on the exact same validation window, using a flux-free
+    channel-normalized state MSE identical across all model families.
+    """
     model.eval()
     trajs = trajectories.to(device).float()
     deltas_d = deltas.to(device).float()
+    scale_d = torch.clamp(channel_scale.to(device).float().view(2), min=1e-6)
 
-    init_history = trajs[:, :history_steps]
-    gt_future = trajs[:, history_steps:]
+    start = min(max(int(t_start), int(history_steps)), trajs.shape[1] - 1)
+    init_history = trajs[:, start - history_steps : start]
+    gt_future = trajs[:, start:]
     pred_future = model.rollout(init_history, deltas_d, steps=gt_future.shape[1])
     per_ch = ((pred_future - gt_future) ** 2).mean(dim=(0, 1, 3))
+    norm_mse = (per_ch / (scale_d ** 2)).mean()
     return {
+        "full_norm_mse": float(norm_mse.item()),
         "full_mse": float(per_ch.mean().item()),
         "full_mse_mz": float(per_ch[0].item()),
         "full_mse_e": float(per_ch[1].item()),
@@ -207,6 +221,7 @@ def main() -> None:
             "num_layers": LOCAL_LAYERS,
             "dt_macro": dt_macro,
             "dx_macro": dx_macro,
+            "substeps": LOCAL_SUBSTEPS,
         }
     else:
         model_config = {
@@ -249,15 +264,17 @@ def main() -> None:
             f"mean={sum(per_channel) / 2:.3e}"
         )
 
+    best_val_score = float("inf")
     best_val_loss = float("inf")
     best_epoch = 0
     best_full_mse = float("inf")
+    best_payload: dict | None = None
     history_log: list[dict[str, float]] = []
     t0 = time.time()
 
     for epoch in range(1, epochs + 1):
         model.train()
-        train_loss_sum = train_mse_sum = 0.0
+        train_loss_sum = train_mse_sum = train_mz_sum = train_e_sum = 0.0
         n_train = 0
 
         for batch in train_loader:
@@ -274,21 +291,26 @@ def main() -> None:
             bsz = history.shape[0]
             train_loss_sum += metrics["loss"] * bsz
             train_mse_sum += metrics["mse"] * bsz
+            train_mz_sum += metrics["mse_mz"] * bsz
+            train_e_sum += metrics["mse_e"] * bsz
             n_train += bsz
 
         scheduler.step()
 
-        train_loss = train_loss_sum / max(1, n_train)
-        train_mse = train_mse_sum / max(1, n_train)
+        denom = max(1, n_train)
+        train_loss = train_loss_sum / denom
+        train_mse = train_mse_sum / denom
         val_metrics = evaluate_rollout(model, val_loader, criterion, rollout_steps, device)
         full_info = evaluate_full_horizon(
-            model, val_blob["trajectories"], val_blob["deltas"], args.history_steps, device
+            model, val_blob["trajectories"], val_blob["deltas"], args.history_steps, channel_scale, device
         )
 
         history_log.append({
             "epoch": float(epoch),
             "train_loss": train_loss,
             "train_mse": train_mse,
+            "train_mse_mz": train_mz_sum / denom,
+            "train_mse_e": train_e_sum / denom,
             "val_loss": val_metrics["loss"],
             "val_mse": val_metrics["mse"],
             "val_mse_mz": val_metrics["mse_mz"],
@@ -297,35 +319,37 @@ def main() -> None:
             **full_info,
         })
 
+        val_score = full_info["full_norm_mse"]
         if (
             math.isfinite(val_metrics["loss"])
-            and math.isfinite(full_info["full_mse"])
-            and val_metrics["loss"] < best_val_loss
+            and math.isfinite(val_score)
+            and val_score < best_val_score
         ):
+            best_val_score = val_score
             best_val_loss = val_metrics["loss"]
             best_epoch = epoch
             best_full_mse = full_info["full_mse"]
-            torch.save(
-                {
-                    "model_type": args.model,
-                    "model_config": model_config,
-                    "model_state_dict": model.state_dict(),
-                    "history_steps": args.history_steps,
-                    "rollout_steps": rollout_steps,
-                    "seed": args.seed,
-                    "dt_macro": dt_macro,
-                    "dx_macro": dx_macro,
-                    "nx_macro": nx_macro,
-                    "channel_scale": channel_scale,
-                    "flux_scale": flux_scale,
-                    "best_epoch": best_epoch,
-                    "best_val_loss": best_val_loss,
-                    "best_full_rollout_mse": best_full_mse,
-                    "train_history": history_log,
-                    "reference_levels": refs,
-                },
-                ckpt_path,
-            )
+            best_payload = {
+                "model_type": args.model,
+                "model_config": model_config,
+                "model_state_dict": copy.deepcopy(model.state_dict()),
+                "history_steps": args.history_steps,
+                "rollout_steps": rollout_steps,
+                "seed": args.seed,
+                "dt_macro": dt_macro,
+                "dx_macro": dx_macro,
+                "nx_macro": nx_macro,
+                "channel_scale": channel_scale,
+                "flux_scale": flux_scale,
+                "selection_metric": "full_norm_mse",
+                "best_epoch": best_epoch,
+                "best_val_score": best_val_score,
+                "best_val_loss": best_val_loss,
+                "best_full_rollout_mse": best_full_mse,
+                "train_history": list(history_log),
+                "reference_levels": refs,
+            }
+            torch.save(best_payload, ckpt_path)
 
         log_every = 1 if args.smoke_test else max(1, epochs // 10)
         if epoch == 1 or epoch % log_every == 0 or epoch == epochs:
@@ -338,9 +362,13 @@ def main() -> None:
                 f"lr={lr_now:.1e} | {time.time() - t0:.1f}s"
             )
 
+    if best_payload is not None:
+        best_payload["train_history"] = history_log
+        torch.save(best_payload, ckpt_path)
+
     print(
         f"\nBest checkpoint saved to {ckpt_path} "
-        f"(epoch {best_epoch}, val_loss={best_val_loss:.4e}, full_MSE={best_full_mse:.4e})"
+        f"(epoch {best_epoch}, full_norm_MSE={best_val_score:.4e}, full_MSE={best_full_mse:.4e})"
     )
 
 

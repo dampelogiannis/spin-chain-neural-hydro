@@ -300,7 +300,9 @@ class LocalConstitutiveNet(nn.Module):
     """
     Strictly local nonlinear PDE baseline: a pointwise (1x1-conv) MLP maps bond-averaged state
     u_{i+1/2} and delta to a 2x2 diffusivity matrix D_theta(u_{i+1/2}, delta), producing flux
-        j_{i+1/2} = -D_theta(u_{i+1/2}, delta) * (u_{i+1}(t) - u_i(t)) / dx.
+        j_{i+1/2} = -D_theta(u_{i+1/2}, delta) * (u_{i+1}(t) - u_i(t)) / dx,
+    evolved with `substeps` explicit finite-volume sub-steps per macroscopic step (matching
+    LinearFickBaseline) and exact 2x2 parabolic Euler stability.
     """
 
     supports_flux_supervision = True
@@ -312,14 +314,18 @@ class LocalConstitutiveNet(nn.Module):
         num_layers: int = 3,
         dt_macro: float = 0.5,
         dx_macro: float = 2.0,
+        substeps: int = 4,
         **_ignored,
     ) -> None:
         super().__init__()
+        if substeps < 1:
+            raise ValueError(f"substeps must be >= 1, got {substeps}.")
         self.history_steps = history_steps
         self.width = width
         self.num_layers = num_layers
         self.dt_macro = float(dt_macro)
         self.dx_macro = float(dx_macro)
+        self.substeps = int(substeps)
 
         layers: list[nn.Module] = [nn.Conv1d(2 * history_steps + 1, width, kernel_size=1), nn.GELU()]
         for _ in range(num_layers - 1):
@@ -329,11 +335,12 @@ class LocalConstitutiveNet(nn.Module):
 
         nn.init.zeros_(self.mlp[-1].bias)
         self.mlp[-1].weight.data.mul_(0.01)
-        cfl_limit = 0.45 * (self.dx_macro ** 2) / self.dt_macro
-        p0 = min(max(0.1 / cfl_limit, 1e-3), 0.5)
+        dt_sub = self.dt_macro / self.substeps
+        cfl_limit = 0.45 * (self.dx_macro ** 2) / dt_sub
+        p0 = min(max(min(1.0, 0.25 * cfl_limit) / cfl_limit, 1e-3), 0.5)
         init_logit = math.log(p0 / (1.0 - p0))
         with torch.no_grad():
-            self.mlp[-1].bias.copy_(torch.tensor([init_logit, 0.0, 0.0, init_logit]))
+            self.mlp[-1].bias.copy_(torch.tensor([init_logit, 0.0, 0.0, 0.0]))
 
     def predict_diffusivity(
         self,
@@ -342,27 +349,42 @@ class LocalConstitutiveNet(nn.Module):
         dt: float | None = None,
         dx: float | None = None,
     ) -> torch.Tensor:
-        """Predict CFL-safe local 2x2 diffusivity matrices D_theta of shape (B, 2, 2, Nx) on faces i+1/2."""
+        """
+        Predict CFL-stable parabolic 2x2 diffusivity matrices D_theta of shape (B, 2, 2, Nx) on
+        faces i+1/2. Parameterizes D = m I + A via half-trace m in (0, cfl_limit) and traceless
+        part A = [[delta_d, d01], [d10, -delta_d]] with eigenvalue split sqrt(|delta_d^2 + d01*d10|)
+        smoothly bounded below min(m, cfl_limit - m). Allows negative diagonal entries (e.g.
+        D_mm < 0 under strong spin-energy coupling when d01*d10 < 0) and arbitrary off-diagonal
+        asymmetry while guaranteeing Re(lambda_i) > 0 and explicit-Euler Von Neumann stability.
+        """
         history, delta_t = _prepare_inputs(history, delta, self.history_steps)
         batch_size, m_steps, _, nx = history.shape
         dt_val = self.dt_macro if dt is None else float(dt)
         dx_val = self.dx_macro if dx is None else float(dx)
-        cfl_limit = 0.45 * (dx_val ** 2) / dt_val
+        dt_sub = dt_val / self.substeps
+        cfl_limit = 0.45 * (dx_val ** 2) / dt_sub
 
         u_face = 0.5 * (history + torch.roll(history, shifts=-1, dims=-1))
         delta_ch = (delta_t.view(batch_size, 1, 1) - 1.5).expand(batch_size, 1, nx)
         inp = torch.cat([u_face.reshape(batch_size, 2 * m_steps, nx), delta_ch], dim=1)
 
         raw = self.mlp(inp).reshape(batch_size, 4, nx)
-        d00 = cfl_limit * torch.sigmoid(raw[:, 0])
-        d11 = cfl_limit * torch.sigmoid(raw[:, 3])
-        geom = torch.sqrt(d00 * d11 + 1e-12)
-        d01 = 0.9 * geom * torch.tanh(raw[:, 1])
-        d10 = 0.9 * geom * torch.tanh(raw[:, 2])
+        m = cfl_limit * torch.sigmoid(raw[:, 0])
+        r_max = 0.99 * torch.minimum(m, cfl_limit - m)
 
-        row_max = torch.maximum(d00 + d01.abs(), d11 + d10.abs())
-        cfl_scale = torch.clamp(cfl_limit / torch.clamp(row_max, min=1e-6), max=1.0)
-        d_mat = torch.stack([d00, d01, d10, d11], dim=1) * cfl_scale.unsqueeze(1)
+        delta_d = raw[:, 1]
+        d01 = raw[:, 2]
+        d10 = raw[:, 3]
+
+        disc = delta_d * delta_d + d01 * d10
+        s = torch.sqrt(disc.abs() + 1e-12)
+        ratio = s / torch.clamp(r_max, min=1e-12)
+        scale = torch.where(ratio > 1e-4, torch.tanh(ratio) / ratio, 1.0 - (ratio * ratio) / 3.0)
+
+        delta_s = delta_d * scale
+        d01_s = d01 * scale
+        d10_s = d10 * scale
+        d_mat = torch.stack([m + delta_s, d01_s, d10_s, m - delta_s], dim=1)
         return d_mat.reshape(batch_size, 2, 2, nx)
 
     def predict_flux(
@@ -387,12 +409,22 @@ class LocalConstitutiveNet(nn.Module):
         dx: float | None = None,
         return_flux: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        history, delta_t = _prepare_inputs(history, delta, self.history_steps)
         dt_val = self.dt_macro if dt is None else float(dt)
         dx_val = self.dx_macro if dx is None else float(dx)
-        flux_right = self.predict_flux(history, delta, dt=dt_val, dx=dx_val)
-        flux_left = torch.roll(flux_right, shifts=1, dims=-1)
-        u_next = history[:, -1] - dt_val * (flux_right - flux_left) / dx_val
-        return (u_next, flux_right) if return_flux else u_next
+        dt_sub = dt_val / self.substeps
+
+        cur = history[:, -1]
+        prefix = history[:, :-1]
+        flux_acc = None
+        for _ in range(self.substeps):
+            sub_hist = torch.cat([prefix, cur.unsqueeze(1)], dim=1) if self.history_steps > 1 else cur.unsqueeze(1)
+            flux_s = self.predict_flux(sub_hist, delta_t, dt=dt_val, dx=dx_val)
+            flux_acc = flux_s if flux_acc is None else (flux_acc + flux_s)
+            cur = cur - dt_sub * (flux_s - torch.roll(flux_s, shifts=1, dims=-1)) / dx_val
+
+        mean_flux = flux_acc / self.substeps
+        return (cur, mean_flux) if return_flux else cur
 
     def rollout(
         self,
@@ -466,24 +498,36 @@ class LinearFickBaseline(nn.Module):
         self.poly_weights.copy_(w.to(dtype=self.poly_weights.dtype, device=self.poly_weights.device))
         return self
 
-    def forward(self, u: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, u: torch.Tensor, delta: torch.Tensor, return_flux: bool = False
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         d_mat = self.diffusivity(delta.to(device=u.device, dtype=u.dtype))  # (B, 2, 2)
         dt_sub = self.dt_macro / self.substeps
         cur = u
+        flux_acc = None
         for _ in range(self.substeps):
             du_dx = (torch.roll(cur, shifts=-1, dims=-1) - cur) / self.dx_macro
             flux = -torch.einsum("bij,bjx->bix", d_mat, du_dx)
+            flux_acc = flux if flux_acc is None else (flux_acc + flux)
             cur = cur - dt_sub * (flux - torch.roll(flux, shifts=1, dims=-1)) / self.dx_macro
-        return cur
+        return (cur, flux_acc / self.substeps) if return_flux else cur
 
-    def rollout(self, history: torch.Tensor, delta: torch.Tensor | float, steps: int) -> torch.Tensor:
+    def rollout(
+        self,
+        history: torch.Tensor,
+        delta: torch.Tensor | float,
+        steps: int,
+        return_fluxes: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         history, delta_t = _prepare_inputs(history, delta, history.shape[1])
         cur = history[:, -1]
-        preds = []
+        preds, fluxes = [], []
         for _ in range(steps):
-            cur = self.forward(cur, delta_t)
+            cur, flux = self.forward(cur, delta_t, return_flux=True)
             preds.append(cur)
-        return torch.stack(preds, dim=1)
+            fluxes.append(flux)
+        pred_traj = torch.stack(preds, dim=1)
+        return (pred_traj, torch.stack(fluxes, dim=1)) if return_fluxes else pred_traj
 
 
 def build_model(model_type: str, **kwargs) -> nn.Module:

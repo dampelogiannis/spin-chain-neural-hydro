@@ -84,6 +84,7 @@ def test_projected_fno_and_local_constitutive_conservation_and_locality():
     torch.manual_seed(19)
     proj = build_model("projected", history_steps=2, modes=8, width=16, num_layers=2).double()
     local = build_model("local", history_steps=2, width=32, num_layers=2).double()
+    local_s1 = build_model("local", history_steps=2, width=32, num_layers=2, substeps=1).double()
     proj.backbone.proj[-1].weight.data.mul_(20.0)
 
     history = torch.randn(4, 2, 2, 32, dtype=torch.float64)
@@ -92,13 +93,23 @@ def test_projected_fno_and_local_constitutive_conservation_and_locality():
     assert conservation_drift(proj.rollout(history, delta, steps=20), history[:, -1]).item() < 1e-13
     assert conservation_drift(local.rollout(history, delta, steps=20), history[:, -1]).item() < 1e-13
 
-    # Perturbing cell 10 in LocalConstitutiveNet can only change cells 9, 10, 11 in one step
+    # Step-averaged flux over substeps must satisfy exact discrete continuity
+    u_next, mean_flux = local(history, delta, return_flux=True)
+    div_j = (mean_flux - torch.roll(mean_flux, shifts=1, dims=-1)) / local.dx_macro
+    assert torch.max(torch.abs((u_next - history[:, -1]) + local.dt_macro * div_j)).item() < 1e-14
+
+    # Perturbing cell 10 changes instantaneous flux only on faces 9 and 10, and 1-substep state on 9, 10, 11
     h_pert = history.clone()
     h_pert[:, -1, 0, 10] += 0.5
-    diff = (local(h_pert, delta) - local(history, delta)).abs().amax(dim=(0, 1))
+    flux_diff = (local.predict_flux(h_pert, delta) - local.predict_flux(history, delta)).abs().amax(dim=(0, 1))
+    outside_faces = torch.ones(32, dtype=torch.bool)
+    outside_faces[[9, 10]] = False
+    assert flux_diff[outside_faces].max().item() < 1e-15
+
+    diff_s1 = (local_s1(h_pert, delta) - local_s1(history, delta)).abs().amax(dim=(0, 1))
     outside = torch.ones(32, dtype=torch.bool)
     outside[[9, 10, 11]] = False
-    assert diff[outside].max().item() < 1e-15
+    assert diff_s1[outside].max().item() < 1e-15
 
 
 def test_flux_supervision_pins_uniform_flux_offset():
@@ -156,10 +167,48 @@ def test_local_constitutive_cfl_stability_and_unforced_asymmetry():
     d_mat = model.predict_diffusivity(history, delta)
     # Permute (B, 2, 2, Nx) -> (B, Nx, 2, 2) for 2x2 eigenvalues
     eigs = torch.linalg.eigvals(d_mat.permute(0, 3, 1, 2))
-    cfl_bound = 0.5 * (2.0 ** 2) / 0.5
+    dt_sub = model.dt_macro / model.substeps
+    cfl_bound = 0.5 * (model.dx_macro ** 2) / dt_sub
     assert (eigs.real > 0.0).all()
     assert (eigs.abs() < cfl_bound).all()
     assert (d_mat[:, 0, 1] - d_mat[:, 1, 0]).abs().max().item() > 1e-3
+
+    rollout = model.rollout(history, delta, steps=80)
+    assert torch.isfinite(rollout).all()
+    assert conservation_drift(rollout, history[:, -1]).item() < 1e-12
+
+
+def test_local_constitutive_represents_negative_diagonal_easy_axis_diffusivity():
+    """Verify LocalConstitutiveNet can exactly express D_mm < 0 (e.g. delta=1.8 Green-Kubo) stably."""
+    import math
+
+    d_target = torch.tensor([[-0.531, -1.505], [2.442, 4.771]], dtype=torch.float64)
+    model = LocalConstitutiveNet(history_steps=1, width=16, num_layers=2, dt_macro=0.5, dx_macro=2.0, substeps=4).double()
+
+    dt_sub = model.dt_macro / model.substeps
+    cfl_limit = 0.45 * (model.dx_macro ** 2) / dt_sub
+    m = 0.5 * (d_target[0, 0] + d_target[1, 1]).item()
+    delta_d = 0.5 * (d_target[0, 0] - d_target[1, 1]).item()
+    d01, d10 = d_target[0, 1].item(), d_target[1, 0].item()
+
+    r_max = 0.99 * min(m, cfl_limit - m)
+    s_star = math.sqrt(abs(delta_d * delta_d + d01 * d10))
+    u = s_star / r_max
+    kappa = math.atanh(u) / u  # exact inverse of tanh(kappa * u) / (kappa * u) == 1 -> scale * raw == target
+
+    with torch.no_grad():
+        model.mlp[-1].weight.zero_()
+        raw_m = math.log(m / (cfl_limit - m))
+        model.mlp[-1].bias.copy_(
+            torch.tensor([raw_m, kappa * delta_d, kappa * d01, kappa * d10], dtype=torch.float64)
+        )
+
+    history = 0.3 * torch.randn(3, 1, 2, 32, dtype=torch.float64)
+    delta = torch.tensor([1.8, 1.8, 1.8], dtype=torch.float64)
+    d_pred = model.predict_diffusivity(history, delta)[0, :, :, 0]
+
+    assert d_pred[0, 0].item() < -0.5
+    assert torch.max(torch.abs(d_pred - d_target)).item() < 1e-6
 
     rollout = model.rollout(history, delta, steps=80)
     assert torch.isfinite(rollout).all()

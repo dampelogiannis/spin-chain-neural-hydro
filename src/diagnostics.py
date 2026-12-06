@@ -78,6 +78,15 @@ def estimate_green_kubo(
     chi = static_susceptibility(beta, field, delta)
     chi_inv = torch.linalg.inv(chi)
     d_reps = l_reps @ chi_inv.unsqueeze(0)
+    d_mean = d_reps.mean(dim=0)
+
+    two_thirds_lag = max(1, (2 * max_lag) // 3)
+    w_early = torch.ones(two_thirds_lag + 1, dtype=torch.float64)
+    w_early[0] = 0.5
+    w_early[-1] = 0.5
+    l_early = torch.einsum("t,trab->rab", w_early * dt, c_stack[: two_thirds_lag + 1])
+    d_early = (l_early @ chi_inv.unsqueeze(0)).mean(dim=0)
+    tail_rel_change = torch.linalg.norm(d_mean - d_early) / (torch.linalg.norm(d_mean) + 1e-12)
 
     thermo = homogeneous_thermo(beta, field, delta)
     u0 = torch.stack([thermo["mz"], thermo["e"]])
@@ -88,8 +97,10 @@ def estimate_green_kubo(
         "chi": chi,
         "L": l_reps.mean(dim=0),
         "L_se": l_reps.std(dim=0, unbiased=num_replicas > 1) * scale_se if num_replicas > 1 else torch.zeros(2, 2, dtype=torch.float64),
-        "D": d_reps.mean(dim=0),
+        "D": d_mean,
         "D_se": d_reps.std(dim=0, unbiased=num_replicas > 1) * scale_se if num_replicas > 1 else torch.zeros(2, 2, dtype=torch.float64),
+        "D_two_thirds_tmax": d_early,
+        "tail_rel_change": tail_rel_change,
         "lags": torch.arange(max_lag + 1, dtype=torch.float64) * dt,
         "correlator": c_stack.mean(dim=1),
     }
@@ -217,3 +228,55 @@ def onsager_consistency_metrics(
         rel = torch.linalg.norm(d_model.double() - gk) / (torch.linalg.norm(gk) + 1e-12)
         out["gk_rel_err"] = float(rel.item())
     return out
+
+
+@torch.no_grad()
+def scan_state_space_passivity(
+    model: nn.Module,
+    nx: int,
+    betas: tuple[float, ...] = (0.7, 1.2, 1.8),
+    fields: tuple[float, ...] = (0.0, 0.4, 1.0),
+    deltas: tuple[float, ...] = (0.75, 1.2, 2.0),
+) -> dict[str, float | int]:
+    """
+    Scan linearized dispersion and Onsager entropy-production positivity across a grid of
+    homogeneous equilibrium states (beta, B, delta). Checks worst-case min_k Re(omega(k)),
+    min_sym_eig_L, Onsager reciprocity, and unmagnetized (B=0) spin-heat decoupling.
+    """
+    min_re_omega = float("inf")
+    min_eig_l = float("inf")
+    max_recip_err = 0.0
+    max_unmag_cross = 0.0
+    n_passive = 0
+    n_total = 0
+
+    for delta in deltas:
+        for beta in betas:
+            for field in fields:
+                thermo = homogeneous_thermo(beta, field, delta)
+                u0 = torch.stack([thermo["mz"], thermo["e"]])
+                chi = static_susceptibility(beta, field, delta)
+                disp = linearized_dispersion(model, u0, delta, nx=nx)
+                ons = onsager_consistency_metrics(disp["D_eff"], chi)
+
+                re_min_state = float(disp["omega"].real.min().item())
+                min_re_omega = min(min_re_omega, re_min_state)
+                min_eig_l = min(min_eig_l, ons["min_sym_eig_L"])
+                max_recip_err = max(max_recip_err, ons["reciprocity_rel_err"])
+                if abs(field) < 1e-12:
+                    d_eff = disp["D_eff"]
+                    diag_norm = float(torch.hypot(d_eff[0, 0], d_eff[1, 1]).item()) + 1e-12
+                    cross_norm = float(torch.hypot(d_eff[0, 1], d_eff[1, 0]).item())
+                    max_unmag_cross = max(max_unmag_cross, cross_norm / diag_norm)
+                if re_min_state > 0.0 and ons["min_sym_eig_L"] > 0.0:
+                    n_passive += 1
+                n_total += 1
+
+    return {
+        "n_states": n_total,
+        "n_passive": n_passive,
+        "min_re_omega": float(min_re_omega),
+        "min_sym_eig_L": float(min_eig_l),
+        "max_reciprocity_rel_err": float(max_recip_err),
+        "max_unmagnetized_cross_ratio": float(max_unmag_cross),
+    }
