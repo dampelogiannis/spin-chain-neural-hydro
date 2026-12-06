@@ -4,10 +4,26 @@ Learning effective coarse-grained dynamics from noisy microscopic simulations �
 
 ## Overview
 
-A guiding principle of emergent hydrodynamics is the drastic reduction of degrees of freedom, a common pattern in many forecasting problems and quantitative modeling, whereby a complex system, consisting of myriads of fast microscopic degrees of freedom, relaxes locally on short timescales, leaving the slow, long-wavelength evolution governed by a handful of effective variables. In statistical mechanics, these are the extensive conserved quantities. In the 1D classical XXZ model, only two quantities are conserved: $z$-magnetization density $m^z(x, t)$ and energy density $e(x, t)$. If local thermal equilibrium holds, the coarse state $\mathbf{u}(x, t) = [m^z(x, t), e(x, t)]$ fixes the local temperature and magnetic field everywhere, and its future should obey a closed conservation law $`\partial_t \mathbf{u} + \partial_x \mathbf{j}(\mathbf{u}) = 0`$. Because omitted slow modes, superdiffusive transients, and steep gradients across anisotropy $\Delta \in [0.5, 2.5]$ can break that textbook two-field reduction, we test directly on microscopic trajectory data when a closed Markovian model of $[m^z, e]$ suffices, when a 12-parameter linear diffusion PDE is already near-optimal, and when nonlinear or history-dependent neural flux operators are genuinely needed. 
+A guiding principle of emergent hydrodynamics — and a common pattern in forecasting and quantitative modeling — is the drastic reduction of degrees of freedom: fast microscopic variables relax locally on short timescales, leaving slow, long-wavelength evolution governed by a handful of extensive conserved quantities. In the 1D classical XXZ spin chain, only two densities are conserved: $z$-magnetization $m^z(x, t)$ and energy $e(x, t)$. When local thermal equilibrium holds, $\mathbf{u}(x, t) = [m^z, e]$ obeys a closed conservation law $\partial_t \mathbf{u} + \partial_x \mathbf{j}(\mathbf{u}) = 0$. Across anisotropy $\Delta \in [0.5, 2.5]$, omitted slow modes, superdiffusive transients, and steep gradients can break that two-field reduction.
 
-We do this by generating microscopic (ground truth) trajectories from `16,384`-chain ensembles (chain of $L = 128$ spins, with a replica `noise_floor`), coarse-graining to `64` fluid-cells, training on 8-step windows ($\Delta t_{\text{macro}} = 0.5$), and benchmarking conservative neural flux operators ($M = 1$ vs. $M = 4$ history steps) against linear and local PDE baselines over **77 autoregressive macroscopic steps** ($t = 1.5 \to 40.0$), as well as **231-step ($3\times$ horizon)** stability checks and independent equilibrium **Green–Kubo** transport tests.
+We generate microscopic ground truth from `16,384`-chain ensembles ($L = 128$ spins, with a replica `noise_floor`), coarse-grain to `64` fluid cells, train on 8-step windows ($\Delta t_{\text{macro}} = 0.5$), and benchmark conservative neural flux operators ($M = 1$ vs. $M = 4$ history steps) against linear and local PDE baselines over **77 autoregressive steps** ($t = 1.5 \to 40.0$), **231-step ($3\times$ horizon)** stability checks, and independent equilibrium **Green–Kubo** transport tests.
 
+### Results at a Glance (77-Step Rollouts, 3 Seeds `mean ± std`)
+
+| Model | Params | In-Dist Mean MSE | In-Dist Median MSE | OOD $\Delta$ Mean MSE | Nonlinear Wall MSE | Max $\lvert\Delta\langle\mathbf{u}\rangle\rvert$ |
+|---|---:|---:|---:|---:|---:|---:|
+| `noise_floor` *(MC floor)* | — | `8.32e-06` | `8.32e-06` | `9.20e-06` | `2.89e-06` | `0.00e+00` |
+| `persistence` *(no change)* | 0 | `4.70e-03` | `3.72e-03` | `4.64e-03` | `5.41e-03` | `0.00e+00` |
+| `linear_fick` *(linear PDE)* | 12 | `1.13e-03` | `6.48e-04` | `2.86e-03` | `3.45e-03` | `2.38e-07` |
+| `local_M1` *(local neural PDE)* | 8.8k | `2.58e-04 ± 1.2e-05` | `1.60e-04 ± 9.6e-06` | `4.81e-04 ± 6.3e-05` | `4.21e-04 ± 4.5e-05` | `2.38e-07` |
+| `unconstrained_M1` *(FNO)* | 113k | `2.02e-04 ± 2.9e-05` | `1.21e-04 ± 3.1e-05` | `2.83e-04 ± 1.5e-05` | `1.42e-04 ± 6.3e-05` | `1.92e-02` |
+| `projected_M1` *(mean-proj FNO)* | 113k | `1.88e-04 ± 3.7e-05` | `9.12e-05 ± 2.4e-06` | `2.67e-04 ± 6.7e-05` | `1.31e-04 ± 5.6e-05` | `2.38e-07` |
+| `flux_M1` *(flux FNO, M=1)* | 113k | `1.72e-04 ± 3.7e-05` | `9.39e-05 ± 3.8e-05` | **`2.00e-04 ± 2.0e-05`** | `1.22e-04 ± 3.8e-05` | `2.38e-07` |
+| **`flux_M4`** *(flux FNO, M=4)* | 113k | **`1.55e-04 ± 4.5e-05`** | **`7.41e-05 ± 1.2e-05`** | `2.11e-04 ± 4.6e-05` | **`8.71e-05 ± 5.4e-05`** | `2.38e-07` |
+
+![Linearized dispersion and canonical physics benchmarks](figures/dispersion_and_benchmarks.png)
+
+![Training curves and extended horizon rollout stability](figures/training_and_stability.png)
 
 ### Main Results (3 Seeds, `mean ± std`)
 * **When simple/local PDEs beat large neural operators — and when they don't:** On weak near-equilibrium perturbations, a **12-parameter linear diffusion fit** (`linear_fick`, running **3.5× faster** than FNO) and an **8.8k-parameter local neural PDE** (`local_M1`) sit within `1.3×–1.4×` of the Monte Carlo `noise_floor`, outperforming `113k`-parameter FNOs. On smooth long-wavelength waves, `local_M1` and FNOs tie. `FluxFormFNO1D` earns its capacity specifically on **steep coupled shocks, localized pulses, and out-of-distribution $\Delta$**, cutting rollout MSE by **4.8× vs. `local_M1`** and **40× vs. `linear_fick`** on nonlinear domain walls and by **2.4× vs. `local_M1`** on unseen $\Delta$ (while running **~77×–92× faster** than the `16,384`-chain microscopic ensemble).
@@ -49,7 +65,7 @@ $$
 
 ---
 
-## Results (Tesla T4 GPU, 3 Seeds `mean ± std`)
+## Detailed Results (Tesla T4 GPU, 3 Seeds `mean ± std`)
 
 All models receive ground-truth history up to $t_0 = 1.5$ and roll forward **77 macroscopic steps** ($t = 2.0 \to 40.0$) autoregressively without access to microscopic data. Error bars report unbiased sample standard deviations across 3 training seeds.
 
@@ -102,9 +118,7 @@ We evaluate four controlled test cases at double ensemble size ($N_{\text{ens}} 
 | `linear_easy_axis` (`2.0`) | `9.95e-06` | `1.35e-05` | `7.85e-06` | `1.21e-05 ± 7e-07` | **`6.81e-06 ± 1.2e-06`** | `7.03e-06 ± 1.0e-06` | `8.16e-06 ± 7e-07` | `2.60e-05 ± 2.6e-05` |
 | `nonlinear_domain_wall` (`1.6`) | `2.89e-06` | `5.41e-03` | `3.45e-03` | `4.21e-04 ± 4.5e-05` | `1.22e-04 ± 3.8e-05` | **`8.71e-05 ± 5.4e-05`** | `1.31e-04 ± 5.6e-05` | `1.42e-04 ± 6.3e-05` |
 
-![Linearized dispersion and canonical physics benchmarks](figures/dispersion_and_benchmarks.png)
-
-> **Reading Figure 2 — Linear Regime Boundary (Middle) vs. Nonlinear Shock (Right):**
+> **Reading the Benchmark Plot (top, first figure) — Linear Regime Boundary (Middle) vs. Nonlinear Shock (Right):**
 > * **Left (3-Seed Linearized Dispersion):** Mode decay rate vs. wavenumber $\tilde{k}$ around uniform magnetized equilibrium ($\beta = 1.2, B = 0.4$). Long-wavelength modes follow diffusive $k^2$ scaling near $\Delta = 1.0$ ($z_{\text{eff}} = 1.97 \pm 0.06$), while the sharp dip at $\tilde{k} \approx 0.52$ ($m = 12$) marks the 12-mode Fourier cutoff where `SpectralConv1d` hands off to its pointwise path.
 > * **Middle (Weak cold pulses, $\delta B = 0.15, \beta = 1.8$):** Because training profiles only use larger field swings ($\ge 0.5$), `local_M1` (`-.`, whose $-\!D_\theta\partial_x\mathbf{u}$ form automatically scales linearly with small slopes) tracks closer to the microscopic curves and achieves near-noise-floor MSE (`5.2e-6`–`7.7e-6`), whereas FNOs (`--` `M=1`, `:` `M=4`) over-smooth weak pulses. At cold easy-plane $\Delta = 0.7$ (solid blue), true width grows quadratically ($\propto t^2$) due to ballistic XY spin waves omitted by any two-field $[m^z, e]$ closure.
 > * **Right (Coupled nonlinear domain wall, $\Delta = 1.6$, 3-seed mean at $T = 40.0$):** Heat rushing into the cold magnetized plateau partially demagnetizes it (`0.84 -> 0.79`, black solid). Constant-$D$ `Linear Fick` (`3.45e-3`) misses plateau relaxation completely; `Local MLP` (`4.21e-4`, red `-.`) captures half the drop; `Flux FNO` (`flux_M1` `1.22e-4`, `flux_M4` **`8.71e-5`** — **4.8× lower MSE** than `local_M1` and **40× lower** than `linear_fick`) matches the full profile closely.
@@ -133,9 +147,7 @@ To verify that models learned genuine transport laws rather than curve-fitting r
 
 ### 4. Overfitting Diagnostics, Passivity Scan & $3\times$ Horizon Stability
 
-![Training curves and extended horizon rollout stability](figures/training_and_stability.png)
-
-> **Reading Figure 4 — Detecting Noise-Floor Memorization & Testing Long-Time Stability:**
+> **Reading the Training & Stability Plot (top, second figure) — Detecting Noise-Floor Memorization & Long-Time Stability:**
 > * **Left & Middle (8-Step vs. 77-Step Learning Curves):** Around **Epoch 5–7**, the `113k`-parameter FNOs' 8-step training error (dashed) drops **below the `8.2e-6` Monte Carlo noise floor**, meaning additional epochs fit sampling noise rather than signal. On 77-step rollouts (middle), fitting that noise causes global-mean `projected_M1` (purple) to **degrade 11.8×** by Epoch 30, whereas local flux continuity (`flux_M1` `2.4×`, `flux_M4` `1.5×`) strongly damps error accumulation, and `8.8k`-parameter `local_M1` (red) exhibits **zero overfitting** (`train/val = 1.01`). Selecting checkpoints via 77-step validation error (`val.pt`) halts FNO training right at Epoch 4–8 before noise memorization begins.
 > * **Right ($3\times$ Horizon Free-Flight Rollout, `231` steps to $t = 117$):** Unrolled **3× beyond the $t = 40$ dataset window** (nearly **30× longer** than the 8-step training horizon), **100% of test trajectories across all seeds stay finite**, conserve total spin and energy to float32 precision (`2.4e-7`–`8.7e-7`), and relax smoothly toward spatial uniformity.
 > * **27-State Thermodynamic Passivity Scan:** Linearizing across a $3 \times 3 \times 3$ grid of $(\beta, B, \Delta)$ equilibria shows `local_M1` guarantees decaying modes ($\mathrm{Re}\,\omega(k) > 0$) on **100% (`27/27`)** of states, while unconstrained `flux_M1`/`flux_M4` emerge passive on **90.1%–92.6% (`~25/27`)** of states (with mild linear anti-diffusion $\mathrm{Re}\,\omega \approx -0.002$ confined to strongly magnetized $B = 1.0$ corners).
