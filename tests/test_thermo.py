@@ -6,9 +6,11 @@ from src.losses import ensemble_noise_floor
 from src.simulator import evolve, sample_local_gibbs
 from src.thermo import (
     equilibration_statistics,
+    finite_ring_susceptibility,
     homogeneous_thermo,
     local_gibbs_expectations,
     sample_equilibrated_local_gibbs,
+    static_susceptibility,
 )
 
 
@@ -113,3 +115,28 @@ def test_replica_split_and_noise_floor_estimate():
     floor = ensemble_noise_floor(reps.permute(1, 0, 2, 3).unsqueeze(0))
     expected_mz = spins[..., 2].var(dim=0).mean().item() / num_chains
     assert 0.5 < floor[0].item() / expected_mz < 2.0
+
+
+def test_cold_easy_axis_zero_field_equilibrates_via_transfer_bridge():
+    gen = torch.Generator().manual_seed(7)
+    _, report = sample_equilibrated_local_gibbs(
+        512,
+        torch.full((128,), 2.35),
+        torch.zeros(128),
+        delta=2.50,
+        min_sweeps=200,
+        max_sweeps=400,
+        check_every=200,
+        generator=gen,
+    )
+    assert report.passed
+    assert report.sweeps == 200
+    assert report.chi2_per_dof < 2.0
+
+    chi_match = finite_ring_susceptibility(1.2, 0.4, 1.5, length=64)
+    chi_inf = static_susceptibility(1.2, 0.4, 1.5)
+    assert torch.max(torch.abs(chi_match - chi_inf)).item() < 1e-4
+
+    chi_ring_cold = finite_ring_susceptibility(2.35, 0.0, 2.50, length=64)
+    chi_inf_cold = static_susceptibility(2.35, 0.0, 2.50)
+    assert 0.0 < chi_ring_cold[0, 0].item() < 64.0 < chi_inf_cold[0, 0].item()

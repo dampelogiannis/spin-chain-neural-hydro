@@ -600,34 +600,6 @@ class LinearFickBaseline(nn.Module):
         return (pred_traj, torch.stack(fluxes, dim=1)) if return_fluxes else pred_traj
 
 
-def _interp_2d_regular(
-    grid: torch.Tensor,
-    x: torch.Tensor,
-    y: torch.Tensor,
-    x_min: float,
-    x_max: float,
-    y_min: float,
-    y_max: float,
-) -> torch.Tensor:
-    """Bilinear interpolation on grid (B, Nx_g, Ny_g) at batched query points x, y (B, Nx)."""
-    b_size = grid.shape[0]
-    nx_g, ny_g = grid.shape[1], grid.shape[2]
-    dx_g = (x_max - x_min) / max(1, nx_g - 1)
-    dy_g = (y_max - y_min) / max(1, ny_g - 1)
-    tx = torch.clamp((x - x_min) / dx_g, 0.0, float(nx_g - 1) - 1e-7)
-    ty = torch.clamp((y - y_min) / dy_g, 0.0, float(ny_g - 1) - 1e-7)
-    ix, iy = tx.long(), ty.long()
-    wx = tx - ix.to(tx.dtype)
-    wy = ty - iy.to(ty.dtype)
-    b_idx = torch.arange(b_size, device=grid.device).unsqueeze(1)
-    return (
-        (1.0 - wx) * (1.0 - wy) * grid[b_idx, ix, iy]
-        + wx * (1.0 - wy) * grid[b_idx, ix + 1, iy]
-        + (1.0 - wx) * wy * grid[b_idx, ix, iy + 1]
-        + wx * wy * grid[b_idx, ix + 1, iy + 1]
-    )
-
-
 def _interp_2d_nonuniform(
     grid: torch.Tensor,
     x: torch.Tensor,
@@ -635,16 +607,17 @@ def _interp_2d_nonuniform(
     xs: torch.Tensor,
     ys: torch.Tensor,
 ) -> torch.Tensor:
-    """Bilinear interpolation on grid (B, N_b, N_f, 2, 2) at batched points x, y (B, Nx)."""
+    """Bilinear interpolation on grid (B, Nx_g, Ny_g, ...) at batched points x, y (B, Nx)."""
     b_size = grid.shape[0]
     xc = torch.clamp(x, xs[0], xs[-1])
     yc = torch.clamp(y, ys[0], ys[-1])
     ix = torch.clamp(torch.searchsorted(xs, xc, right=True) - 1, 0, xs.shape[0] - 2)
     iy = torch.clamp(torch.searchsorted(ys, yc, right=True) - 1, 0, ys.shape[0] - 2)
-    wx = (xc - xs[ix]) / torch.clamp(xs[ix + 1] - xs[ix], min=1e-12)
-    wy = (yc - ys[iy]) / torch.clamp(ys[iy + 1] - ys[iy], min=1e-12)
-    wx_ = wx[..., None, None]
-    wy_ = wy[..., None, None]
+    wx = (xc - xs[ix]) / torch.clamp(xs[ix + 1] - xs[ix], min=1e-15)
+    wy = (yc - ys[iy]) / torch.clamp(ys[iy + 1] - ys[iy], min=1e-15)
+    extra = (None,) * (grid.ndim - 3)
+    wx_ = wx[(..., *extra)]
+    wy_ = wy[(..., *extra)]
     b_idx = torch.arange(b_size, device=grid.device).unsqueeze(1)
     return (
         (1.0 - wx_) * (1.0 - wy_) * grid[b_idx, ix, iy]
@@ -712,10 +685,8 @@ class GreenKuboPDEBaseline(nn.Module):
         if abs(float(fields_t[0].item())) > 1e-12:
             raise ValueError(f"fields[0] must be 0.0 for Z_2 spin-flip symmetry, got {fields_t[0].item()}.")
 
-        thermo_betas = torch.linspace(0.05, 2.8, 48, dtype=torch.float64)
-        thermo_fields = torch.linspace(0.0, 3.0, 48, dtype=torch.float64)
-        db_th = float(thermo_betas[1] - thermo_betas[0])
-        df_th = float(thermo_fields[1] - thermo_fields[0])
+        thermo_betas = torch.linspace(0.05, 2.8, 56, dtype=torch.float64)
+        thermo_fields = 3.0 * (torch.linspace(0.0, 1.0, 64, dtype=torch.float64) ** 3)
         bb, ff = torch.meshgrid(thermo_betas, thermo_fields, indexing="ij")
 
         mz_meshes, e_meshes, dmz_dbs, dmz_dfs, de_dbs, de_dfs = [], [], [], [], [], []
@@ -724,10 +695,12 @@ class GreenKuboPDEBaseline(nn.Module):
             mz_g, e_g = th["mz"], th["e"]
             mz_meshes.append(mz_g)
             e_meshes.append(e_g)
-            dmz_dbs.append(torch.gradient(mz_g, spacing=db_th, dim=0)[0])
-            dmz_dfs.append(torch.gradient(mz_g, spacing=df_th, dim=1)[0])
-            de_dbs.append(torch.gradient(e_g, spacing=db_th, dim=0)[0])
-            de_dfs.append(torch.gradient(e_g, spacing=df_th, dim=1)[0])
+            g_mz_b, g_mz_f = torch.gradient(mz_g, spacing=(thermo_betas, thermo_fields))
+            g_e_b, g_e_f = torch.gradient(e_g, spacing=(thermo_betas, thermo_fields))
+            dmz_dbs.append(g_mz_b)
+            dmz_dfs.append(g_mz_f)
+            de_dbs.append(g_e_b)
+            de_dfs.append(g_e_f)
 
         n_d, n_b, n_f = len(deltas_t), len(betas_t), len(fields_t)
         d_table = torch.zeros((n_d, n_b, n_f, 2, 2), dtype=torch.float64)
@@ -794,18 +767,19 @@ class GreenKuboPDEBaseline(nn.Module):
         b_hat = tb[nn_idx // n_f]
         f_hat = tf[nn_idx % n_f]
 
-        for _ in range(4):
-            dm = mz_abs - _interp_2d_regular(mz_g, b_hat, f_hat, b_min, b_max, f_min, f_max)
-            de = e_val - _interp_2d_regular(e_g, b_hat, f_hat, b_min, b_max, f_min, f_max)
-            j00 = _interp_2d_regular(dmz_db, b_hat, f_hat, b_min, b_max, f_min, f_max)
-            j01 = _interp_2d_regular(dmz_df, b_hat, f_hat, b_min, b_max, f_min, f_max)
-            j10 = _interp_2d_regular(de_db, b_hat, f_hat, b_min, b_max, f_min, f_max)
-            j11 = _interp_2d_regular(de_df, b_hat, f_hat, b_min, b_max, f_min, f_max)
+        for _ in range(5):
+            dm = mz_abs - _interp_2d_nonuniform(mz_g, b_hat, f_hat, tb, tf)
+            de = e_val - _interp_2d_nonuniform(e_g, b_hat, f_hat, tb, tf)
+            j00 = _interp_2d_nonuniform(dmz_db, b_hat, f_hat, tb, tf)
+            j01 = _interp_2d_nonuniform(dmz_df, b_hat, f_hat, tb, tf)
+            j10 = _interp_2d_nonuniform(de_db, b_hat, f_hat, tb, tf)
+            j11 = _interp_2d_nonuniform(de_df, b_hat, f_hat, tb, tf)
             det = j00 * j11 - j01 * j10
             det_sign = torch.where(det >= 0.0, 1.0, -1.0)
-            sdet = torch.where(det.abs() > 1e-10, det, det_sign * 1e-10)
-            db_step = torch.clamp((j11 * dm - j01 * de) / sdet, -0.5, 0.5)
-            df_step = torch.clamp((-j10 * dm + j00 * de) / sdet, -0.5, 0.5)
+            sdet = torch.where(det.abs() > 1e-12, det, det_sign * 1e-12)
+            db_step = torch.clamp((j11 * dm - j01 * de) / sdet, -0.4, 0.4)
+            f_scale = 0.5 * f_hat + 0.002
+            df_step = torch.clamp((-j10 * dm + j00 * de) / sdet, -f_scale, f_scale)
             b_hat = torch.clamp(b_hat + db_step, b_min, b_max)
             f_hat = torch.clamp(f_hat + df_step, f_min, f_max)
 

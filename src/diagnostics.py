@@ -11,7 +11,12 @@ import torch
 import torch.nn as nn
 
 from src.simulator import compute_currents, yoshida4_step
-from src.thermo import homogeneous_thermo, sample_equilibrated_local_gibbs, static_susceptibility
+from src.thermo import (
+    finite_ring_susceptibility,
+    homogeneous_thermo,
+    sample_equilibrated_local_gibbs,
+    static_susceptibility,
+)
 
 
 @torch.no_grad()
@@ -76,7 +81,12 @@ def estimate_green_kubo(
     weights[-1] = 0.5
     l_reps = torch.einsum("t,trab->rab", weights * dt, c_stack)
 
-    chi = static_susceptibility(beta, field, delta)
+    thermo = homogeneous_thermo(beta, field, delta)
+    xi_max = max(float(thermo["xi_par"].item()), float(thermo["xi_perp"].item()))
+    if xi_max > length / 8.0:
+        chi = finite_ring_susceptibility(beta, field, delta, length=length)
+    else:
+        chi = static_susceptibility(beta, field, delta)
     chi_inv = torch.linalg.inv(chi)
     d_reps = l_reps @ chi_inv.unsqueeze(0)
     d_mean = d_reps.mean(dim=0)
@@ -89,7 +99,6 @@ def estimate_green_kubo(
     d_early = (l_early @ chi_inv.unsqueeze(0)).mean(dim=0)
     tail_rel_change = torch.linalg.norm(d_mean - d_early) / (torch.linalg.norm(d_mean) + 1e-12)
 
-    thermo = homogeneous_thermo(beta, field, delta)
     u0 = torch.stack([thermo["mz"], thermo["e"]])
     scale_se = 1.0 / math.sqrt(num_replicas) if num_replicas > 1 else 0.0
 

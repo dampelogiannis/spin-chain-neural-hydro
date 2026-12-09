@@ -1192,7 +1192,7 @@ def _build_or_load_gk_pde(
         else:
             deltas = (0.50, 0.75, 1.00, 1.40, 1.80, 2.20, 2.50)
             betas = (0.25, 0.70, 1.20, 1.75, 2.35)
-            fields = (0.0, 0.40, 1.00, 1.80)
+            fields = (0.0, 0.04, 0.35, 1.00, 1.80)
             gk_cfg = dict(length=lattice_size, num_chains=2048, num_replicas=4, dt=0.05, t_max=15.0, run_factor=3)
         print(
             f"Building Green-Kubo lookup table ({len(deltas)}x{len(betas)}x{len(fields)} = "

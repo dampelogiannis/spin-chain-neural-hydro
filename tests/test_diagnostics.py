@@ -14,7 +14,13 @@ from src.losses import (
     ensemble_noise_floor,
     leave_one_out_replica_targets,
 )
-from src.models import FluxFormFNO1D, LinearFickBaseline, LocalConstitutiveNet, UnconstrainedFNO1D
+from src.models import (
+    FluxFormFNO1D,
+    GreenKuboPDEBaseline,
+    LinearFickBaseline,
+    LocalConstitutiveNet,
+    UnconstrainedFNO1D,
+)
 from src.simulator import compute_energy_density
 from src.thermo import homogeneous_thermo, sample_equilibrated_local_gibbs, static_susceptibility
 
@@ -230,3 +236,64 @@ def test_companion_passivity_catches_unstable_memory_mode_and_offdiag_reciprocit
     ons = onsager_consistency_metrics(d_skew, torch.eye(2, dtype=torch.float64))
     assert ons["reciprocity_rel_err"] < 0.03
     assert ons["offdiag_reciprocity_err"] > 0.99
+
+
+def test_green_kubo_cold_easy_axis_zero_field_and_clustered_inversion():
+    gk = estimate_green_kubo(
+        beta=2.35,
+        field=0.0,
+        delta=2.50,
+        length=64,
+        num_chains=256,
+        num_replicas=4,
+        dt=0.05,
+        t_max=1.0,
+        run_factor=2,
+        seed=5,
+    )
+    assert torch.isfinite(gk["D"]).all()
+    assert gk["D"][0, 0].item() > 0.0 and gk["D"][1, 1].item() > 0.0
+
+    deltas = torch.tensor([2.2, 2.5], dtype=torch.float64)
+    betas = torch.tensor([1.0, 2.35], dtype=torch.float64)
+    fields = torch.tensor([0.0, 0.5], dtype=torch.float64)
+    tb = torch.linspace(0.05, 2.8, 56, dtype=torch.float64)
+    tf = 3.0 * (torch.linspace(0.0, 1.0, 64, dtype=torch.float64) ** 3)
+    bb, ff = torch.meshgrid(tb, tf, indexing="ij")
+    mz_m, e_m, dmz_db, dmz_df, de_db, de_df = [], [], [], [], [], []
+    for d in deltas.tolist():
+        th = homogeneous_thermo(bb, ff, d, n_quad=64)
+        mz_m.append(th["mz"])
+        e_m.append(th["e"])
+        gb, gf = torch.gradient(th["mz"], spacing=(tb, tf))
+        eb, ef = torch.gradient(th["e"], spacing=(tb, tf))
+        dmz_db.append(gb)
+        dmz_df.append(gf)
+        de_db.append(eb)
+        de_df.append(ef)
+
+    table = {
+        "deltas": deltas.float(),
+        "betas": betas.float(),
+        "fields": fields.float(),
+        "d_table": torch.ones(2, 2, 2, 2, 2),
+        "thermo_betas": tb.float(),
+        "thermo_fields": tf.float(),
+        "mz_mesh": torch.stack(mz_m, 0).float(),
+        "e_mesh": torch.stack(e_m, 0).float(),
+        "dmz_db": torch.stack(dmz_db, 0).float(),
+        "dmz_df": torch.stack(dmz_df, 0).float(),
+        "de_db": torch.stack(de_db, 0).float(),
+        "de_df": torch.stack(de_df, 0).float(),
+    }
+    gk_pde = GreenKuboPDEBaseline(table).double()
+    th_q = homogeneous_thermo(2.35, 0.0007, 2.50, n_quad=96)
+    b_hat, f_hat = gk_pde._invert_blended_delta(
+        torch.tensor([0]),
+        torch.tensor([1]),
+        torch.tensor([1.0], dtype=torch.float64),
+        th_q["mz"].abs().view(1, 1),
+        th_q["e"].view(1, 1),
+    )
+    assert abs(float(b_hat.item()) - 2.35) < 5e-3
+    assert abs(float(f_hat.item()) - 0.0007) < 2e-4

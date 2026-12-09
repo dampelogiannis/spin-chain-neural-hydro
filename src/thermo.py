@@ -127,6 +127,36 @@ def static_susceptibility(
     return 0.5 * (chi + chi.T)
 
 
+def finite_ring_susceptibility(
+    beta: float,
+    field: float,
+    delta: float,
+    length: int,
+    n_quad: int = 96,
+    eps: float = 1e-4,
+) -> torch.Tensor:
+    """
+    Exact finite-ring 2x2 static susceptibility chi_{ab} = d<u_a>/d(lambda_b) on a periodic
+    chain of `length` sites, matching the finite-L Gibbs ensemble when xi_par is comparable to L.
+    """
+    if beta < 2.0 * eps:
+        raise ValueError(f"beta={beta} must exceed 2*eps={2.0 * eps} for central differencing.")
+    b_prof = torch.full((length,), float(beta), dtype=_DTYPE)
+    f_prof = torch.full((length,), float(field), dtype=_DTYPE)
+
+    b_plus = local_gibbs_expectations(b_prof, f_prof + eps, delta, n_quad=n_quad)
+    b_minus = local_gibbs_expectations(b_prof, f_prof - eps, delta, n_quad=n_quad)
+    t_plus = local_gibbs_expectations(b_prof - eps, f_prof, delta, n_quad=n_quad)
+    t_minus = local_gibbs_expectations(b_prof + eps, f_prof, delta, n_quad=n_quad)
+
+    chi_mm = (b_plus["mz"].mean() - b_minus["mz"].mean()) / (2.0 * eps)
+    chi_em = (b_plus["e"].mean() - b_minus["e"].mean()) / (2.0 * eps)
+    chi_me = (t_plus["mz"].mean() - t_minus["mz"].mean()) / (2.0 * eps)
+    chi_ee = (t_plus["e"].mean() - t_minus["e"].mean()) / (2.0 * eps)
+    chi = torch.stack([torch.stack([chi_mm, chi_me]), torch.stack([chi_em, chi_ee])])
+    return 0.5 * (chi + chi.T)
+
+
 def _ring_environments(kernels: torch.Tensor, shifts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-bond ring environments M_i = A_{i+1} ... A_{L-1} A_0 ... A_{i-1} and their log-scales."""
     length, n, _ = kernels.shape
@@ -245,6 +275,66 @@ def informed_initial_spins(
     return _sample_von_mises_fisher_s2(kappa_vec, generator)
 
 
+def transfer_bridge_initial_spins(
+    num_chains: int,
+    beta_profile: torch.Tensor,
+    field_profile: torch.Tensor,
+    delta: float,
+    n_quad: int = 96,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """
+    Exact 1D transfer-matrix Markov bridge initializer for z_i = S_i^z across the periodic ring
+    (azimuthal sector m=0, capturing full Ising/easy-axis domain structure in O(L) time before
+    Heat-Bath relaxation of continuous z and azimuthal angles phi).
+    """
+    device = beta_profile.device
+    dtype = beta_profile.dtype
+    beta_cpu = beta_profile.detach().to("cpu", _DTYPE)
+    field_cpu = field_profile.detach().to("cpu", _DTYPE)
+    length = int(beta_cpu.shape[0])
+
+    z, w = _gauss_legendre(n_quad)
+    b_left, b_right = field_cpu, torch.roll(field_cpu, shifts=-1)
+    kernels, _, _ = _bond_kernels(beta_cpu, b_left, b_right, delta, z, w, sector=0)
+
+    suffix: list[torch.Tensor] = [torch.empty(0)] * (length + 1)
+    suffix[length] = torch.eye(n_quad, dtype=_DTYPE)
+    cur = suffix[length]
+    for i in range(length - 1, -1, -1):
+        cur = kernels[i] @ cur
+        cur = cur / torch.clamp(cur.abs().max(), min=1e-300)
+        suffix[i] = cur
+
+    cpu_gen: torch.Generator | None = None
+    if generator is not None:
+        if generator.device.type == "cpu":
+            cpu_gen = generator
+        else:
+            seed_val = int(torch.randint(0, 2**31 - 1, (1,), device=generator.device, generator=generator).item())
+            cpu_gen = torch.Generator(device="cpu").manual_seed(seed_val)
+
+    p0 = torch.diagonal(suffix[0]).clamp(min=0.0)
+    if float(p0.sum().item()) <= 0.0:
+        p0 = torch.ones(n_quad, dtype=_DTYPE)
+    q0 = torch.multinomial(p0, num_chains, replacement=True, generator=cpu_gen)
+    qs = [q0]
+    qc = q0
+    for i in range(length - 1):
+        probs = (kernels[i][qc, :] * suffix[i + 1][:, q0].T).clamp(min=0.0)
+        probs = torch.where(probs.sum(dim=-1, keepdim=True) > 0.0, probs, torch.ones_like(probs))
+        qc = torch.multinomial(probs, 1, generator=cpu_gen).squeeze(-1)
+        qs.append(qc)
+
+    z_init = z[torch.stack(qs, dim=1)].to(device=device, dtype=dtype)
+    s_perp = torch.sqrt(torch.clamp(1.0 - z_init * z_init, min=0.0))
+    if generator is None:
+        phi = (2.0 * math.pi) * torch.rand((num_chains, length), device=device, dtype=dtype)
+    else:
+        phi = (2.0 * math.pi) * torch.rand((num_chains, length), generator=generator, device=device, dtype=dtype)
+    return torch.stack([s_perp * torch.cos(phi), s_perp * torch.sin(phi), z_init], dim=-1)
+
+
 def sample_equilibrated_local_gibbs(
     num_chains: int,
     beta_profile: torch.Tensor,
@@ -257,12 +347,12 @@ def sample_equilibrated_local_gibbs(
     generator: torch.Generator | None = None,
     exact: dict[str, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, EquilibrationReport]:
-    """Heat-bath sampling from informed_initial_spins, sweeping until chi^2/dof < chi2_tol."""
+    """Heat-bath sampling from transfer_bridge_initial_spins, sweeping until chi^2/dof < chi2_tol."""
     if exact is None:
         exact = local_gibbs_expectations(beta_profile, field_profile, delta)
 
-    init = informed_initial_spins(
-        num_chains, exact["mz"], beta_profile.device, beta_profile.dtype, generator
+    init = transfer_bridge_initial_spins(
+        num_chains, beta_profile, field_profile, delta, generator=generator
     )
     spins = sample_local_gibbs(
         num_chains, beta_profile, field_profile, delta,
