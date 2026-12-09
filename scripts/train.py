@@ -31,6 +31,9 @@ from src.models import build_model
 ROLLOUT_STEPS = 8
 MODES = 12
 WIDTH = 32
+STENCIL_WIDTH = 64
+STENCIL_LAYERS = 4
+STENCIL_KERNEL = 3
 LOCAL_WIDTH = 64
 NUM_LAYERS = 4
 LOCAL_LAYERS = 3
@@ -170,7 +173,10 @@ def evaluate_full_horizon(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train models on XXZ hydrodynamic trajectories.")
     parser.add_argument(
-        "--model", type=str, default="flux", choices=["flux", "local", "projected", "unconstrained"]
+        "--model",
+        type=str,
+        default="flux",
+        choices=["flux", "stencil", "local", "projected", "unconstrained"],
     )
     parser.add_argument("--history-steps", type=int, default=1)
     parser.add_argument("--epochs", type=int, default=30)
@@ -222,6 +228,15 @@ def main() -> None:
             "dt_macro": dt_macro,
             "dx_macro": dx_macro,
             "substeps": LOCAL_SUBSTEPS,
+        }
+    elif args.model == "stencil":
+        model_config = {
+            "history_steps": args.history_steps,
+            "width": STENCIL_WIDTH,
+            "num_layers": STENCIL_LAYERS,
+            "kernel_size": STENCIL_KERNEL,
+            "dt_macro": dt_macro,
+            "dx_macro": dx_macro,
         }
     else:
         model_config = {

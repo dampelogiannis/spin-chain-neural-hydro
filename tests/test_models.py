@@ -4,11 +4,14 @@ import torch
 from src.losses import SobolevRolloutLoss, conservation_drift
 from src.models import (
     FluxFormFNO1D,
+    FluxFormStencilCNN1D,
+    GreenKuboPDEBaseline,
     LinearFickBaseline,
     LocalConstitutiveNet,
     UnconstrainedFNO1D,
     build_model,
 )
+from src.thermo import homogeneous_thermo
 
 
 @pytest.mark.parametrize("history_steps", [1, 4])
@@ -213,3 +216,109 @@ def test_local_constitutive_represents_negative_diagonal_easy_axis_diffusivity()
     rollout = model.rollout(history, delta, steps=80)
     assert torch.isfinite(rollout).all()
     assert conservation_drift(rollout, history[:, -1]).item() < 1e-12
+
+
+def test_stencil_cnn_conservation_fixed_point_and_strict_locality():
+    torch.manual_seed(43)
+    model = build_model("stencil", history_steps=1, width=64, num_layers=4, kernel_size=3).double()
+    n_params = sum(p.numel() for p in model.parameters())
+    assert 100_000 < n_params < 115_000
+
+    # Amplify output layer so untrained conservation / fixed-point checks are nontrivial
+    model.backbone.proj[-1].weight.data.mul_(10.0)
+    history = torch.randn(4, 1, 2, 32, dtype=torch.float64)
+    delta = torch.tensor([0.6, 1.0, 1.6, 2.2], dtype=torch.float64)
+    assert conservation_drift(model.rollout(history, delta, steps=40), history[:, -1]).item() < 1e-13
+
+    u0 = torch.tensor([[[0.3], [-0.7]], [[-0.2], [-0.4]], [[0.0], [-1.0]], [[0.1], [-0.9]]], dtype=torch.float64)
+    h_unif = u0.unsqueeze(1).expand(4, 1, 2, 32).clone()
+    roll_unif = model.rollout(h_unif, delta, steps=20)
+    assert torch.max(torch.abs(roll_unif - h_unif)).item() < 1e-14
+
+    # Strict 10-cell receptive field on nx=32: perturbing cell 16 affects only bonds 11..20
+    h_pert = history.clone()
+    h_pert[:, -1, 0, 16] += 0.5
+    flux_diff = (model.predict_flux(h_pert, delta) - model.predict_flux(history, delta)).abs().amax(dim=(0, 1))
+    outside_faces = torch.ones(32, dtype=torch.bool)
+    outside_faces[11:21] = False
+    assert flux_diff[outside_faces].max().item() < 1e-15
+    assert flux_diff[11:21].min().item() > 1e-10
+
+    # Ring-length L invariance: local window embedded in nx=64 gives identical center flux
+    h64 = torch.zeros(1, 1, 2, 64, dtype=torch.float64)
+    h64[:, :, :, :32] = history[:1]
+    f32 = model.predict_flux(history[:1], delta[:1])[:, :, 16]
+    f64 = model.predict_flux(h64, delta[:1])[:, :, 16]
+    assert torch.max(torch.abs(f32 - f64)).item() < 1e-14
+
+
+def test_green_kubo_pde_thermodynamic_inversion_symmetry_and_conservation():
+    deltas = torch.tensor([0.8, 1.2, 1.6, 2.0], dtype=torch.float64)
+    betas = torch.tensor([0.4, 1.0, 1.8], dtype=torch.float64)
+    fields = torch.tensor([0.0, 0.5, 1.2], dtype=torch.float64)
+
+    thermo_betas = torch.linspace(0.05, 2.8, 48, dtype=torch.float64)
+    thermo_fields = torch.linspace(0.0, 3.0, 48, dtype=torch.float64)
+    db_th = float(thermo_betas[1] - thermo_betas[0])
+    df_th = float(thermo_fields[1] - thermo_fields[0])
+    bb, ff = torch.meshgrid(thermo_betas, thermo_fields, indexing="ij")
+
+    mz_m, e_m, dmz_db, dmz_df, de_db, de_df = [], [], [], [], [], []
+    for d in deltas.tolist():
+        th = homogeneous_thermo(bb, ff, d, n_quad=64)
+        mz_m.append(th["mz"])
+        e_m.append(th["e"])
+        dmz_db.append(torch.gradient(th["mz"], spacing=db_th, dim=0)[0])
+        dmz_df.append(torch.gradient(th["mz"], spacing=df_th, dim=1)[0])
+        de_db.append(torch.gradient(th["e"], spacing=db_th, dim=0)[0])
+        de_df.append(torch.gradient(th["e"], spacing=df_th, dim=1)[0])
+
+    def _analytic_d(beta: float, field_abs: float, delta: float) -> torch.Tensor:
+        return torch.tensor(
+            [[1.0 + 0.2 * beta, -0.3 * field_abs * beta], [-0.2 * field_abs * beta, 2.0 + 0.1 * delta]],
+            dtype=torch.float64,
+        )
+
+    d_tab = torch.zeros(len(deltas), len(betas), len(fields), 2, 2, dtype=torch.float64)
+    for id_, d in enumerate(deltas.tolist()):
+        for ib, b in enumerate(betas.tolist()):
+            for if_, f in enumerate(fields.tolist()):
+                d_tab[id_, ib, if_] = _analytic_d(b, f, d)
+
+    table = {
+        "deltas": deltas.float(),
+        "betas": betas.float(),
+        "fields": fields.float(),
+        "d_table": d_tab.float(),
+        "thermo_betas": thermo_betas.float(),
+        "thermo_fields": thermo_fields.float(),
+        "mz_mesh": torch.stack(mz_m, 0).float(),
+        "e_mesh": torch.stack(e_m, 0).float(),
+        "dmz_db": torch.stack(dmz_db, 0).float(),
+        "dmz_df": torch.stack(dmz_df, 0).float(),
+        "de_db": torch.stack(de_db, 0).float(),
+        "de_df": torch.stack(de_df, 0).float(),
+    }
+    gk_pde = GreenKuboPDEBaseline(table, dt_macro=0.5, dx_macro=2.0, substeps=8).double()
+
+    b_q, f_q, d_q = 1.2, 0.7, 1.55
+    th_q = homogeneous_thermo(b_q, f_q, d_q, n_quad=96)
+    u_pos = torch.tensor([[[float(th_q["mz"])], [float(th_q["e"])]]], dtype=torch.float64).expand(1, 2, 16)
+    d_pred = gk_pde.predict_diffusivity(u_pos, d_q)[0, :, :, 0]
+    assert torch.max(torch.abs(d_pred - _analytic_d(b_q, f_q, d_q))).item() < 2e-2
+
+    u_neg = u_pos.clone()
+    u_neg[:, 0] *= -1.0
+    d_neg = gk_pde.predict_diffusivity(u_neg, d_q)[0, :, :, 0]
+    flip = torch.diag(torch.tensor([-1.0, 1.0], dtype=torch.float64))
+    assert torch.max(torch.abs(d_neg - flip @ d_pred @ flip)).item() < 1e-12
+
+    th0 = homogeneous_thermo(1.1, 0.0, 1.4, n_quad=96)
+    u_zero = torch.tensor([[[0.0], [float(th0["e"])]]], dtype=torch.float64).expand(1, 2, 16)
+    d_zero = gk_pde.predict_diffusivity(u_zero, 1.4)[0, :, :, 0]
+    assert abs(float(d_zero[0, 1])) < 1e-12 and abs(float(d_zero[1, 0])) < 1e-12
+
+    h = u_pos.unsqueeze(1) + 0.05 * torch.randn(2, 1, 2, 16, dtype=torch.float64)
+    roll = gk_pde.rollout(h, torch.tensor([1.1, 1.7], dtype=torch.float64), steps=40)
+    assert torch.isfinite(roll).all()
+    assert conservation_drift(roll, h[:, -1]).item() < 1e-13
