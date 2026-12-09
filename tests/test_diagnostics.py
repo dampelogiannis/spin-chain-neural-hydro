@@ -9,6 +9,11 @@ from src.diagnostics import (
     onsager_consistency_metrics,
     scan_state_space_passivity,
 )
+from src.losses import (
+    cross_replica_target_noise_floor,
+    ensemble_noise_floor,
+    leave_one_out_replica_targets,
+)
 from src.models import FluxFormFNO1D, LinearFickBaseline, LocalConstitutiveNet, UnconstrainedFNO1D
 from src.simulator import compute_energy_density
 from src.thermo import homogeneous_thermo, sample_equilibrated_local_gibbs, static_susceptibility
@@ -181,3 +186,47 @@ def test_state_space_passivity_scan():
     assert scan["min_re_omega"] > 0.0
     assert math.isfinite(scan["max_reciprocity_rel_err"])
     assert math.isfinite(scan["max_unmagnetized_cross_ratio"])
+
+
+def test_cross_replica_scoring_prevents_correlated_noise_cheating():
+    gen = torch.Generator().manual_seed(101)
+    sigma = 0.05
+    # Two independent noisy replicas with frozen correlated noise around true mean 0
+    noise = sigma * torch.randn((128, 2, 1, 2, 16), generator=gen, dtype=torch.float64)
+    replicas = noise.expand(128, 2, 10, 2, 16).clone()
+    ens_mean = replicas.mean(dim=1)
+
+    same_floor = ensemble_noise_floor(replicas[:, :, 1:]).mean().item()
+    cross_floor = cross_replica_target_noise_floor(replicas[:, :, 1:]).mean().item()
+    assert abs(cross_floor / same_floor - 2.0) < 1e-6
+
+    # Same-ensemble persistence cheats with 0.0 < same_floor, while cross-replica persistence is ~2 * cross_floor
+    same_persist_mse = ((ens_mean[:, :1] - ens_mean[:, 1:]) ** 2).mean().item()
+    assert same_persist_mse < same_floor
+
+    target_other = leave_one_out_replica_targets(replicas)[:, :, 1:]
+    cross_persist_mse = ((replicas[:, :, :1] - target_other) ** 2).mean().item()
+    oracle_mse = ((torch.zeros_like(target_other) - target_other) ** 2).mean().item()
+    assert cross_persist_mse > 1.5 * cross_floor
+    assert abs(oracle_mse - cross_floor) / cross_floor < 0.05
+
+
+def test_companion_passivity_catches_unstable_memory_mode_and_offdiag_reciprocity():
+    # alpha = -1.15 gives decaying slow mode (Re(omega_slow) > 0) but unstable memory mode |lambda| ~ 1.15 > 1
+    d_true = torch.tensor([[0.35, 0.05], [0.05, 0.25]], dtype=torch.float64)
+    model = _CattaneoMemoryModel(d_true, alpha=-1.15, dt_macro=0.1, dx_macro=2.0)
+    disp = linearized_dispersion(model, torch.tensor([0.2, -0.4]), delta=1.0, nx=16)
+
+    assert disp["omega"][:, 0].real.min().item() > 0.0
+    assert disp["max_companion_modulus"].item() > 1.10
+    assert disp["min_decay_rate_all_modes"].item() < 0.0
+
+    scan = scan_state_space_passivity(model, nx=16, betas=(1.0,), fields=(0.0,), deltas=(1.0,))
+    assert scan["n_mode_stable"] == 0
+    assert scan["n_passive"] == 0
+
+    # Off-diagonal reciprocity catches opposite-sign small couplings missed by Frobenius norm
+    d_skew = torch.tensor([[2.0, -0.04], [0.04, 2.0]], dtype=torch.float64)
+    ons = onsager_consistency_metrics(d_skew, torch.eye(2, dtype=torch.float64))
+    assert ons["reciprocity_rel_err"] < 0.03
+    assert ons["offdiag_reciprocity_err"] > 0.99

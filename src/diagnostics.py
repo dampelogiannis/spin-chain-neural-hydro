@@ -5,6 +5,7 @@ operator dispersion omega(k) around homogeneous equilibria.
 
 from __future__ import annotations
 import copy
+import itertools
 import math
 import torch
 import torch.nn as nn
@@ -126,7 +127,10 @@ def linearized_dispersion(
     """
     if nx < 4 or nx % 2 != 0:
         raise ValueError(f"nx must be an even integer >= 4, got nx={nx}.")
-    m_dev = next((p.device for p in model.parameters()), torch.device("cpu"))
+    m_dev = next(
+        (t.device for t in itertools.chain(model.parameters(), model.buffers())),
+        torch.device("cpu"),
+    )
     model64 = copy.deepcopy(model).to(device=m_dev, dtype=torch.float64).eval()
     m_steps = int(getattr(model64, "history_steps", 1))
     dt = float(model64.dt_macro)
@@ -158,6 +162,7 @@ def linearized_dispersion(
     if m_steps == 1:
         g_hydro = blocks[0].permute(2, 0, 1)  # (K_pos, 2, 2)
         eigvals = torch.linalg.eigvals(g_hydro)
+        all_vals = eigvals
     else:
         n_k = k_phys.shape[0]
         comp = torch.zeros((n_k, 2 * m_steps, 2 * m_steps), dtype=torch.complex128)
@@ -184,6 +189,10 @@ def linearized_dispersion(
     order = torch.argsort(omega.real, dim=-1)
     omega = torch.gather(omega, dim=-1, index=order)
 
+    all_mod = torch.abs(all_vals)
+    max_mod = all_mod.max().real
+    min_decay_all = (-torch.log(torch.clamp(all_mod, min=1e-30)) / dt).min().real
+
     n_fit = min(4, k_eff.shape[0])
     re_slow = omega[:n_fit, 0].real
     if torch.all(re_slow > 1e-10):
@@ -199,6 +208,9 @@ def linearized_dispersion(
         "omega": omega,
         "D_eff": d_eff,
         "z_eff_lowk": z_eff,
+        "all_eigvals": all_vals,
+        "max_companion_modulus": max_mod,
+        "min_decay_rate_all_modes": min_decay_all,
     }
 
 
@@ -210,17 +222,22 @@ def onsager_consistency_metrics(
     """
     Check whether a learned 2x2 diffusivity matrix D_model respects linear irreversible
     thermodynamics for implied Onsager matrix L = D_model @ chi:
-      - reciprocity_rel_err: |L_01 - L_10| / ||L||_F  (0 if Onsager symmetric)
-      - min_sym_eig_L:       lambda_min((L + L^T)/2)  (>= 0 required by positive entropy production)
-      - gk_rel_err:          ||D_model - D_gk||_F / ||D_gk||_F  (if D_gk provided)
+      - reciprocity_rel_err:     |L_01 - L_10| / ||L||_F  (Frobenius-normalized)
+      - offdiag_reciprocity_err: |L_01 - L_10| / (|L_01| + |L_10| + eps)  (off-diagonal normalized)
+      - min_sym_eig_L:           lambda_min((L + L^T)/2)  (>= 0 required by positive entropy production)
+      - gk_rel_err:              ||D_model - D_gk||_F / ||D_gk||_F  (if D_gk provided)
     """
     l_mat = d_model.double() @ chi.double()
     l_sym = 0.5 * (l_mat + l_mat.T)
     recip = torch.abs(l_mat[0, 1] - l_mat[1, 0]) / (torch.linalg.norm(l_mat) + 1e-12)
+    offdiag_recip = torch.abs(l_mat[0, 1] - l_mat[1, 0]) / (
+        torch.abs(l_mat[0, 1]) + torch.abs(l_mat[1, 0]) + 1e-12
+    )
     min_eig = torch.linalg.eigvalsh(l_sym)[0]
 
     out = {
         "reciprocity_rel_err": float(recip.item()),
+        "offdiag_reciprocity_err": float(offdiag_recip.item()),
         "min_sym_eig_L": float(min_eig.item()),
     }
     if d_gk is not None:
@@ -239,14 +256,17 @@ def scan_state_space_passivity(
     deltas: tuple[float, ...] = (0.75, 1.2, 2.0),
 ) -> dict[str, float | int]:
     """
-    Scan linearized dispersion and Onsager entropy-production positivity across a grid of
-    homogeneous equilibrium states (beta, B, delta). Checks worst-case min_k Re(omega(k)),
-    min_sym_eig_L, Onsager reciprocity, and unmagnetized (B=0) spin-heat decoupling.
+    Scan linearized dispersion (across all 2M companion modes) and Onsager entropy-production
+    positivity across a grid of homogeneous equilibrium states (beta, B, delta).
     """
     min_re_omega = float("inf")
+    max_comp_mod = 0.0
     min_eig_l = float("inf")
     max_recip_err = 0.0
+    max_mag_offdiag_recip = 0.0
     max_unmag_cross = 0.0
+    n_mode_stable = 0
+    n_entropy_pos = 0
     n_passive = 0
     n_total = 0
 
@@ -259,8 +279,10 @@ def scan_state_space_passivity(
                 disp = linearized_dispersion(model, u0, delta, nx=nx)
                 ons = onsager_consistency_metrics(disp["D_eff"], chi)
 
-                re_min_state = float(disp["omega"].real.min().item())
+                re_min_state = float(disp["min_decay_rate_all_modes"].item())
+                mod_max_state = float(disp["max_companion_modulus"].item())
                 min_re_omega = min(min_re_omega, re_min_state)
+                max_comp_mod = max(max_comp_mod, mod_max_state)
                 min_eig_l = min(min_eig_l, ons["min_sym_eig_L"])
                 max_recip_err = max(max_recip_err, ons["reciprocity_rel_err"])
                 if abs(field) < 1e-12:
@@ -268,15 +290,28 @@ def scan_state_space_passivity(
                     diag_norm = float(torch.hypot(d_eff[0, 0], d_eff[1, 1]).item()) + 1e-12
                     cross_norm = float(torch.hypot(d_eff[0, 1], d_eff[1, 0]).item())
                     max_unmag_cross = max(max_unmag_cross, cross_norm / diag_norm)
-                if re_min_state > 0.0 and ons["min_sym_eig_L"] > 0.0:
+                else:
+                    max_mag_offdiag_recip = max(max_mag_offdiag_recip, ons["offdiag_reciprocity_err"])
+
+                mode_ok = re_min_state > 0.0
+                ent_ok = ons["min_sym_eig_L"] > 0.0
+                if mode_ok:
+                    n_mode_stable += 1
+                if ent_ok:
+                    n_entropy_pos += 1
+                if mode_ok and ent_ok:
                     n_passive += 1
                 n_total += 1
 
     return {
         "n_states": n_total,
+        "n_mode_stable": n_mode_stable,
+        "n_entropy_positive": n_entropy_pos,
         "n_passive": n_passive,
         "min_re_omega": float(min_re_omega),
+        "max_companion_modulus": float(max_comp_mod),
         "min_sym_eig_L": float(min_eig_l),
         "max_reciprocity_rel_err": float(max_recip_err),
+        "max_magnetized_offdiag_reciprocity_err": float(max_mag_offdiag_recip),
         "max_unmagnetized_cross_ratio": float(max_unmag_cross),
     }

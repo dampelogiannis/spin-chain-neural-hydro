@@ -27,6 +27,45 @@ def ensemble_noise_floor(replica_trajectories: torch.Tensor) -> torch.Tensor:
     return (var_single / num_replicas).mean(dim=(0, 1, 3)).float()
 
 
+def single_replica_noise_floor(replica_trajectories: torch.Tensor) -> torch.Tensor:
+    """
+    Unbiased per-channel variance Var(u_r) of a single replica around the infinite-ensemble mean,
+    for replica_trajectories of shape (N, R, T, 2, Nx) with R >= 2.
+    """
+    num_replicas = replica_trajectories.shape[1]
+    if num_replicas < 2:
+        raise ValueError("Need at least 2 replicas to estimate single-replica variance.")
+    var_single = replica_trajectories.double().var(dim=1, unbiased=True)
+    return var_single.mean(dim=(0, 1, 3)).float()
+
+
+def cross_replica_target_noise_floor(replica_trajectories: torch.Tensor) -> torch.Tensor:
+    """
+    Exact irreducible target MSE lower bound Var(u^(-r) - mu) = Var(u_r) / (R - 1) when scoring
+    forecasts initialized from replica r against the leave-one-out mean of the remaining R-1
+    independent replicas. Equals Var(u_r) for R = 2.
+    """
+    num_replicas = replica_trajectories.shape[1]
+    if num_replicas < 2:
+        raise ValueError("Need at least 2 replicas to estimate cross-replica noise floor.")
+    var_single = replica_trajectories.double().var(dim=1, unbiased=True)
+    return (var_single / (num_replicas - 1)).mean(dim=(0, 1, 3)).float()
+
+
+def leave_one_out_replica_targets(replicas: torch.Tensor) -> torch.Tensor:
+    """
+    For `replicas` of shape (N, R, ...), return leave-one-out target tensor of the same shape
+    where entry [:, r] is the mean over all replicas r' != r.
+    """
+    if replicas.ndim < 2:
+        raise ValueError(f"Expected at least 2 dimensions (N, R, ...), got {tuple(replicas.shape)}.")
+    num_replicas = replicas.shape[1]
+    if num_replicas < 2:
+        raise ValueError("Need at least 2 replicas for leave-one-out targets.")
+    total = replicas.sum(dim=1, keepdim=True)
+    return (total - replicas) / float(num_replicas - 1)
+
+
 def persistence_mse(history: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
     """Per-channel MSE of the trivial persistence forecast u(t + k dt) = u(t)."""
     pred = history[:, -1:].expand_as(targets)
