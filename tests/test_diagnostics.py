@@ -297,3 +297,25 @@ def test_green_kubo_cold_easy_axis_zero_field_and_clustered_inversion():
     )
     assert abs(float(b_hat.item()) - 2.35) < 5e-3
     assert abs(float(f_hat.item()) - 0.0007) < 2e-4
+
+
+def test_companion_dispersion_handles_high_k_complex_and_shift_modes():
+    """Verify M>1 companion dispersion never selects shift-register null modes at high k."""
+    bias = torch.tensor([0.0, 0.0, 5.0, -5.0])
+    m1 = LocalConstitutiveNet(history_steps=1, width=16, num_layers=2, dt_macro=0.5, dx_macro=2.0, substeps=4)
+    m4 = LocalConstitutiveNet(history_steps=4, width=16, num_layers=2, dt_macro=0.5, dx_macro=2.0, substeps=4)
+    for model in (m1, m4):
+        for p in model.parameters():
+            p.data.zero_()
+        model.mlp[-1].bias.data.copy_(bias)
+
+    u0 = torch.tensor([0.0, -0.5])
+    disp1 = linearized_dispersion(m1, u0, delta=1.2, nx=64)
+    disp4 = linearized_dispersion(m4, u0, delta=1.2, nx=64)
+    assert torch.allclose(disp4["D_eff"], disp1["D_eff"], atol=1e-6)
+    assert torch.allclose(disp4["omega"].real, disp1["omega"].real, atol=1e-6)
+    assert torch.allclose(disp4["omega"].imag.abs(), disp1["omega"].imag.abs(), atol=1e-6)
+    assert torch.isfinite(disp4["omega"]).all()
+
+    scan = scan_state_space_passivity(m4, nx=32, betas=(0.8,), fields=(0.0, 0.4), deltas=(1.2,))
+    assert scan["n_states"] == 2

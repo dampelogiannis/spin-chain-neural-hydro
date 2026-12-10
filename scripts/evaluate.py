@@ -855,7 +855,7 @@ def _run_stability_and_learning_diagnostics(
             "final_to_best_full_val_ratio_mean": float(np.mean(ratios_late)),
         }
 
-        if mname in ("flux_M1", "flux_M4", "stencil_M1", "local_M1", "projected_M1"):
+        if mname in ("flux_M1", "flux_M4", "stencil_M1", "local_M1", "local_M4", "projected_M1"):
             col = palette.get(mname, "tab:gray")
             ax_short.semilogy(epochs, tr_mse.mean(axis=0), "--", color=col, lw=1.1, alpha=0.8)
             ax_short.semilogy(epochs, va_mse.mean(axis=0), "-", color=col, lw=1.5, label=mname)
@@ -942,7 +942,7 @@ def _run_stability_and_learning_diagnostics(
             "max_drift_mean": float(np.mean(drifts)) if drifts else float("nan"),
             "final_to_initial_spatial_var_ratio": float(np.mean(ratios)) if ratios else float("nan"),
         }
-        if sv_curves and mname in ("flux_M1", "flux_M4", "stencil_M1", "local_M1", "projected_M1"):
+        if sv_curves and mname in ("flux_M1", "flux_M4", "stencil_M1", "local_M1", "local_M4", "projected_M1"):
             ax_long.semilogy(
                 ts_long,
                 np.maximum(np.mean(sv_curves, axis=0), 1e-8),

@@ -172,6 +172,7 @@ def linearized_dispersion(
         g_hydro = blocks[0].permute(2, 0, 1)  # (K_pos, 2, 2)
         eigvals = torch.linalg.eigvals(g_hydro)
         all_vals = eigvals
+        g_hydro0 = g_hydro[0]
     else:
         n_k = k_phys.shape[0]
         comp = torch.zeros((n_k, 2 * m_steps, 2 * m_steps), dtype=torch.complex128)
@@ -181,20 +182,27 @@ def linearized_dispersion(
             comp[:, 2 * s : 2 * (s + 1), 2 * (s + 1) : 2 * (s + 2)] = torch.eye(2, dtype=torch.complex128)
 
         all_vals, all_vecs = torch.linalg.eig(comp)  # (K_pos, 2M), (K_pos, 2M, 2M)
-        idx = torch.argsort(torch.abs(all_vals - 1.0), dim=-1)[:, :2]
+        curr_norm = torch.linalg.norm(all_vecs[:, -2:, :], dim=1)
+        dist_to_one = torch.abs(all_vals - 1.0) + torch.where(curr_norm < 1e-12, 1e6, 0.0)
+        idx = torch.argsort(dist_to_one, dim=-1)[:, :2]
         eigvals = torch.gather(all_vals, dim=-1, index=idx)
-        v_slow = torch.gather(all_vecs, dim=-1, index=idx.unsqueeze(1).expand(-1, 2 * m_steps, -1))
 
-        # Orthonormal basis Q of the 2D hydrodynamic subspace avoids eigenvector degeneracy issues
-        q_basis, _ = torch.linalg.qr(v_slow)                       # (K_pos, 2M, 2)
-        b_sub = q_basis.mH @ comp @ q_basis                        # (K_pos, 2, 2)
-        q_curr = q_basis[:, -2:, :]                                # (K_pos, 2, 2)
-        g_hydro = q_curr @ b_sub @ torch.linalg.inv(q_curr)        # (K_pos, 2, 2)
+        # Orthonormal basis Q of the k->0 2D hydrodynamic subspace avoids eigenvector degeneracy issues
+        v_slow0 = all_vecs[0][:, idx[0]]                          # (2M, 2)
+        q_basis0, _ = torch.linalg.qr(v_slow0)                    # (2M, 2)
+        b_sub0 = q_basis0.mH @ comp[0] @ q_basis0                 # (2, 2)
+        q_curr0 = q_basis0[-2:, :]                                # (2, 2)
+        g_hydro0 = q_curr0 @ b_sub0 @ torch.linalg.pinv(q_curr0)  # (2, 2)
 
     eye2 = torch.eye(2, dtype=torch.float64)
-    d_eff = (eye2 - g_hydro[0].real) / (dt * (k_eff[0] ** 2))
+    d_eff = (eye2 - g_hydro0.real) / (dt * (k_eff[0] ** 2))
 
-    omega = -torch.log(eigvals) / dt
+    safe_eigvals = torch.where(
+        torch.abs(eigvals) > 1e-30,
+        eigvals,
+        torch.full_like(eigvals, 1e-30),
+    )
+    omega = -torch.log(safe_eigvals) / dt
     order = torch.argsort(omega.real, dim=-1)
     omega = torch.gather(omega, dim=-1, index=order)
 
